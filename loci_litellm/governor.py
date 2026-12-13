@@ -414,6 +414,10 @@ def _decide_spend(req: Request, snap: Snapshot, caps: Caps, catalog: Catalog) ->
     def reject(code: str, cap: Decimal, status: int = 429) -> Decision:
         return Decision("reject", code, status, cap, reservation, req.model, own_arm, tuple(notes), False)
 
+    # A chain that is all local and priced at zero cannot add spend, so no spend line refuses or moves it.
+    if reservation == 0 and not _is_cloud(chain):
+        return allow(["free_local"], explore=False)
+
     if req.interactive and snap.day_total + reservation > caps.interactive_stop:
         return reject("budget_abs_stop", caps.interactive_stop)
 
