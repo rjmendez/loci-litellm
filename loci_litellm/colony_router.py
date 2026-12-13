@@ -1228,9 +1228,11 @@ class LociColonyRouter(CustomLogger):
         if not shadow_enabled() or not isinstance(data, dict):
             return None
         router = self.router
+        meta = data.get("metadata")
+        pinned = isinstance(meta, dict) and meta.get("loci_explore_allowed") is False
         try:
             decision = router.decide(request_from_data(data))
-            if decision.acted and decision.model and decision.model != data.get("model"):
+            if not pinned and decision.acted and decision.model and decision.model != data.get("model"):
                 data["model"] = decision.model
                 metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
                 metadata["loci_router"] = {"decision_id": decision.decision_id, "slice": decision.slice}

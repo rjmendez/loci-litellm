@@ -413,7 +413,7 @@ def test_stop_file_answers_503_after_the_one_second_cache_while_zero_tier_and_he
     stopped = g.process(body())
     assert isinstance(stopped, GovernorRejection) and (stopped.status_code, stopped.code) == (503, "stopped")
     assert stopped.headers == {"Retry-After": "30"}
-    assert g.process(body(metadata={"loci_tier": "ZERO"})) is None
+    assert g.process(body(metadata={"loci_tier": "ZERO"})).code == "stopped"     # a client cannot exempt itself
     assert g.process(body(), call_type="health") is None
     assert len(store.reservations) == 2                                   # the two early calls only
     (tmp_path / "STOP").unlink()

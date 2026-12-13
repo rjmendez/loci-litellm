@@ -246,7 +246,7 @@ With enforcement on, a tool-carrying request over a hard cap gets HTTP 429 with 
 to the cheapest adequate arm if that fits under the cap; interactive callers are downgraded, never rejected, until the
 absolute stop. The spend path fails closed (503 `budget_gate_error`); only optimisation steps fail open, counted in
 `stats()`, and more than five such events in 60 s make the Governor fail closed (`governor_degraded`). `STOP` answers 503
-`stopped` (health and ZERO-tier calls pass); `PAUSE` only switches off learning and exploration. Remove the callback or set
+`stopped` (health calls pass); `PAUSE` only switches off learning and exploration. Remove the callback or set
 `LOCI_GOVERNOR=observe` to roll back.
 
 Enforcement also covers:

@@ -2,7 +2,7 @@
 
 What it does, per request, before the call:
   G8  a STOP file (checked at most once a second) answers 503 `stopped`; a PAUSE file only switches off learning
-      and exploration (cheap routing is untouched). Health calls and ZERO-tier calls always pass.
+      and exploration (cheap routing is untouched). Health calls always pass.
   G1  a worst-case reservation (Decimal) is taken against a local-day cap, a rolling-24h cap, and each client's
       cap. The reservation is the most expensive deployment over the alias's whole retry/fallback chain, times
       (1 + retries); the actual cost replaces it when the call settles.
@@ -181,6 +181,7 @@ class Arm:
     max_input_tokens: Optional[int] = None
     local: bool = False
     card: str = ""                            # the device a local arm runs on (concurrency is limited per card)
+    remote: bool = False                      # served off-machine despite looking local (an Ollama cloud tag)
 
     @property
     def price_in(self) -> Decimal:
@@ -193,6 +194,11 @@ class Arm:
     @property
     def priced(self) -> bool:
         return self.in_per_mtok is not None and self.out_per_mtok is not None
+
+    @property
+    def free_local(self) -> bool:
+        """Local, not forwarded off the machine, and both prices stated as zero."""
+        return self.local and not self.remote and self.in_per_mtok == 0 and self.out_per_mtok == 0
 
 
 UNKNOWN_ARM = Arm(arm_id="(unknown)", model_name="(unknown)")
@@ -214,7 +220,9 @@ class Catalog:
     prices come from model_info and nothing here knows a model or host name."""
 
     def __init__(self, arms: Sequence[Arm] = (), fallbacks: Optional[Mapping[str, Sequence[str]]] = None,
-                 num_retries: int = DEFAULT_RETRIES, p95_completion: Optional[Mapping[str, int]] = None) -> None:
+                 num_retries: int = DEFAULT_RETRIES, p95_completion: Optional[Mapping[str, int]] = None,
+                 other_fallbacks: Sequence[Mapping[str, Sequence[str]]] = ()) -> None:
+        self.other_fallbacks = tuple(other_fallbacks)   # context-window and content-policy fallback maps
         self.arms = tuple(arms)
         self.fallbacks = {k: tuple(v) for k, v in (fallbacks or {}).items()}
         self.num_retries = num_retries
@@ -227,7 +235,8 @@ class Catalog:
     def from_model_list(cls, model_list: Iterable[Mapping[str, Any]],
                         fallbacks: Optional[Mapping[str, Sequence[str]]] = None,
                         num_retries: int = DEFAULT_RETRIES,
-                        p95_completion: Optional[Mapping[str, int]] = None) -> "Catalog":
+                        p95_completion: Optional[Mapping[str, int]] = None,
+                        other_fallbacks: Sequence[Mapping[str, Sequence[str]]] = ()) -> "Catalog":
         from loci_litellm.cost_ledger import _is_local_deployment
 
         arms: list[Arm] = []
@@ -248,8 +257,11 @@ class Catalog:
                 out_per_mtok=_per_mtok(info.get("output_cost_per_token", params.get("output_cost_per_token"))),
                 supports_tools=info.get("supports_function_calling") is True,
                 max_input_tokens=ctx if isinstance(ctx, int) and not isinstance(ctx, bool) else None,
-                local=bool(local), card=str(info.get("loci_card") or urlparse(str(params.get("api_base") or "")).netloc or name)))
-        return cls(arms, fallbacks, num_retries, p95_completion)
+                local=bool(local), card=str(info.get("loci_card") or urlparse(str(params.get("api_base") or "")).netloc or name),
+                remote=any(params.get(key) for key in ("fallbacks", "context_window_fallbacks", "silent_model"))
+                or "cloud" in str(params.get("model") or "").lower()
+                or (urlparse(str(params.get("api_base") or "")).hostname or "").endswith("ollama.com")))
+        return cls(arms, fallbacks, num_retries, p95_completion, other_fallbacks)
 
     def groups(self) -> dict[str, list[Arm]]:
         return self._groups
@@ -283,6 +295,28 @@ class Catalog:
             out.extend(self._groups.get(name, ()))
         return out
 
+    def only_free_local(self, model_name: str) -> bool:
+        """Every deployment any kind of fallback can reach from the alias is free and local. A name with no
+        model group cannot be checked, so it fails."""
+        maps = (self.fallbacks, *self.other_fallbacks)
+        seen: set[str] = set()
+        queue = [model_name]
+        while queue:
+            name = queue.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            arms = self._groups.get(name)
+            if not arms or not all(arm.free_local for arm in arms):
+                return False
+            # The router also matches a fallback key with the provider prefix added or stripped.
+            bare = name.split("/", 1)[-1]
+            for table in maps:
+                for key, targets in table.items():
+                    if key == "*" or key.split("/", 1)[-1] == bare:
+                        queue.extend(targets)
+        return True
+
     def reservation(self, chain: Sequence[Arm], prompt_tokens: int, completion_tokens: int,
                     retries: Optional[int] = None) -> Decimal:
         """Worst case over the chain: the dearest arm's cost for (prompt, completion), times 1 + retries attempts.
@@ -313,6 +347,7 @@ class Request:
     client_cap: Optional[Decimal] = None
     lease_ok: bool = False            # a valid large-context lease was presented
     trimmable_tokens: int = 0         # prompt tokens a grounding trim would remove
+    own_routing: bool = False         # the request carries its own fallbacks or router settings
 
 
 @dataclass(frozen=True)
@@ -413,6 +448,10 @@ def _decide_spend(req: Request, snap: Snapshot, caps: Caps, catalog: Catalog) ->
 
     def reject(code: str, cap: Decimal, status: int = 429) -> Decision:
         return Decision("reject", code, status, cap, reservation, req.model, own_arm, tuple(notes), False)
+
+    # A request that can only reach free local deployments cannot add spend: no spend line refuses or moves it.
+    if reservation == 0 and not req.own_routing and catalog.only_free_local(req.model):
+        return allow(["free_local"], explore=False)
 
     if req.interactive and snap.day_total + reservation > caps.interactive_stop:
         return reject("budget_abs_stop", caps.interactive_stop)
@@ -922,6 +961,9 @@ class Context:
     notes: list = field(default_factory=list)
 
 
+_ROUTING_KEYS = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks", "router_settings_override")
+
+
 def _metadata(data: dict) -> dict:
     metadata = data.get("metadata")
     if not isinstance(metadata, dict):
@@ -1033,14 +1075,13 @@ class Governor:
                       max_tokens=data.get("max_tokens", data.get("max_completion_tokens")),
                       has_tools=needs_tools(data), client=who.name, interactive=who.interactive,
                       rw=who.rw or metadata.get("loci_rw") is True, client_cap=who.cap_day,
-                      lease_ok=lease_ok, trimmable_tokens=trimmable)
+                      lease_ok=lease_ok, trimmable_tokens=trimmable,
+                      own_routing=any(data.get(key) is not None for key in _ROUTING_KEYS))
         return req, who.notes
 
-    def _is_exempt(self, data: dict, call_type: Any) -> bool:
-        if str(call_type or "") in _EXEMPT_CALL_TYPES:
-            return True
-        metadata = data.get("metadata")
-        return isinstance(metadata, dict) and str(metadata.get("loci_tier") or "").upper() == "ZERO"
+    def _is_exempt(self, call_type: Any) -> bool:
+        # Call type comes from the proxy. Nothing in the request body may exempt a call: any client can write it.
+        return str(call_type or "") in _EXEMPT_CALL_TYPES
 
     def process(self, data: dict, call_type: Any = None) -> Optional[GovernorRejection]:
         """Decide for one request. Edits `data` only when enforcing (a downgrade) and for bookkeeping metadata.
@@ -1048,7 +1089,7 @@ class Governor:
         if not isinstance(data, dict):
             return None
         self._count("calls")
-        if self._is_exempt(data, call_type):
+        if self._is_exempt(call_type):
             self._count("exempt")
             return None
         now = float(self._clock())
@@ -1288,13 +1329,22 @@ def _litellm_catalog() -> Catalog:
     router = getattr(proxy_server, "llm_router", None)
     if router is None:
         return Catalog()
-    settings = getattr(router, "fallbacks", None)
-    fallbacks: dict[str, list[str]] = {}
-    for item in settings or []:
-        if isinstance(item, dict):
-            for key, value in item.items():
-                fallbacks[str(key)] = [str(v) for v in value]
-    return Catalog.from_model_list(router.model_list, fallbacks, int(getattr(router, "num_retries", DEFAULT_RETRIES) or 0))
+    def table(attr: str) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = {}
+        for item in getattr(router, attr, None) or []:
+            if isinstance(item, dict):
+                for key, value in item.items():
+                    out[str(key)] = [str(v) for v in value]
+        return out
+
+    aliases = {str(name): [str(to.get("model") if isinstance(to, dict) else to)]
+               for name, to in (getattr(router, "model_group_alias", None) or {}).items()}
+    litellm = sys.modules.get("litellm")
+    module_wide = {"*": ["(litellm.model_fallbacks)"]} if getattr(litellm, "model_fallbacks", None) else {}
+    return Catalog.from_model_list(router.model_list, table("fallbacks"),
+                                   int(getattr(router, "num_retries", DEFAULT_RETRIES) or 0),
+                                   other_fallbacks=(table("context_window_fallbacks"), table("content_policy_fallbacks"),
+                                                    aliases, module_wide))
 
 
 def build_governor_from_env(clock: Callable[[], float] = time.time) -> Governor:
