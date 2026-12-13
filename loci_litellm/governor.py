@@ -2,7 +2,7 @@
 
 What it does, per request, before the call:
   G8  a STOP file (checked at most once a second) answers 503 `stopped`; a PAUSE file only switches off learning
-      and exploration (cheap routing is untouched). Health calls and ZERO-tier calls always pass.
+      and exploration (cheap routing is untouched). Health calls always pass.
   G1  a worst-case reservation (Decimal) is taken against a local-day cap, a rolling-24h cap, and each client's
       cap. The reservation is the most expensive deployment over the alias's whole retry/fallback chain, times
       (1 + retries); the actual cost replaces it when the call settles.
@@ -258,7 +258,8 @@ class Catalog:
                 supports_tools=info.get("supports_function_calling") is True,
                 max_input_tokens=ctx if isinstance(ctx, int) and not isinstance(ctx, bool) else None,
                 local=bool(local), card=str(info.get("loci_card") or urlparse(str(params.get("api_base") or "")).netloc or name),
-                remote="cloud" in str(params.get("model") or "").lower()
+                remote=any(params.get(key) for key in ("fallbacks", "context_window_fallbacks", "silent_model"))
+                or "cloud" in str(params.get("model") or "").lower()
                 or (urlparse(str(params.get("api_base") or "")).hostname or "").endswith("ollama.com")))
         return cls(arms, fallbacks, num_retries, p95_completion, other_fallbacks)
 
@@ -308,9 +309,12 @@ class Catalog:
             arms = self._groups.get(name)
             if not arms or not all(arm.free_local for arm in arms):
                 return False
+            # The router also matches a fallback key with the provider prefix added or stripped.
+            bare = name.split("/", 1)[-1]
             for table in maps:
-                queue.extend(table.get(name, ()))
-                queue.extend(table.get("*", ()))
+                for key, targets in table.items():
+                    if key == "*" or key.split("/", 1)[-1] == bare:
+                        queue.extend(targets)
         return True
 
     def reservation(self, chain: Sequence[Arm], prompt_tokens: int, completion_tokens: int,
@@ -1075,11 +1079,9 @@ class Governor:
                       own_routing=any(data.get(key) is not None for key in _ROUTING_KEYS))
         return req, who.notes
 
-    def _is_exempt(self, data: dict, call_type: Any) -> bool:
-        if str(call_type or "") in _EXEMPT_CALL_TYPES:
-            return True
-        metadata = data.get("metadata")
-        return isinstance(metadata, dict) and str(metadata.get("loci_tier") or "").upper() == "ZERO"
+    def _is_exempt(self, call_type: Any) -> bool:
+        # Call type comes from the proxy. Nothing in the request body may exempt a call: any client can write it.
+        return str(call_type or "") in _EXEMPT_CALL_TYPES
 
     def process(self, data: dict, call_type: Any = None) -> Optional[GovernorRejection]:
         """Decide for one request. Edits `data` only when enforcing (a downgrade) and for bookkeeping metadata.
@@ -1087,7 +1089,7 @@ class Governor:
         if not isinstance(data, dict):
             return None
         self._count("calls")
-        if self._is_exempt(data, call_type):
+        if self._is_exempt(call_type):
             self._count("exempt")
             return None
         now = float(self._clock())
@@ -1335,9 +1337,14 @@ def _litellm_catalog() -> Catalog:
                     out[str(key)] = [str(v) for v in value]
         return out
 
+    aliases = {str(name): [str(to.get("model") if isinstance(to, dict) else to)]
+               for name, to in (getattr(router, "model_group_alias", None) or {}).items()}
+    litellm = sys.modules.get("litellm")
+    module_wide = {"*": ["(litellm.model_fallbacks)"]} if getattr(litellm, "model_fallbacks", None) else {}
     return Catalog.from_model_list(router.model_list, table("fallbacks"),
                                    int(getattr(router, "num_retries", DEFAULT_RETRIES) or 0),
-                                   other_fallbacks=(table("context_window_fallbacks"), table("content_policy_fallbacks")))
+                                   other_fallbacks=(table("context_window_fallbacks"), table("content_policy_fallbacks"),
+                                                    aliases, module_wide))
 
 
 def build_governor_from_env(clock: Callable[[], float] = time.time) -> Governor:

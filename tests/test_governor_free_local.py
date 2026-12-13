@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from types import SimpleNamespace
 from decimal import Decimal as D
 
 import pytest
 
 from loci_litellm.colony_router import LociColonyRouter
-from loci_litellm.governor import Arm, Catalog, Request, Snapshot, decide
+from loci_litellm.governor import Arm, Catalog, Request, Snapshot, _litellm_catalog, decide
 
 from tests._governor_fixtures import RecordingStore, body, caps, catalog, make_governor
 
@@ -92,3 +93,26 @@ def test_the_canary_does_not_move_a_request_the_governor_pinned(monkeypatch, met
     data = {"model": "free", "messages": [{"role": "user", "content": "hi"}], "metadata": dict(metadata)}
     asyncio.run(hook.async_pre_call_hook(None, None, data, "acompletion"))
     assert data["model"] == expected
+
+
+def _deployment(name, model="ollama/qwen3:4b", price=0, **params):
+    return {"model_name": name, "litellm_params": {"model": model, "api_base": "http://127.0.0.1:11440", **params},
+            "model_info": {"input_cost_per_token": price, "output_cost_per_token": price}}
+
+
+@pytest.mark.parametrize("params,router,module,exempt", [
+    ({}, {}, None, True),
+    ({"fallbacks": ["paid"]}, {}, None, False),
+    ({"silent_model": "paid"}, {}, None, False),
+    ({}, {"fallbacks": [{"openai/free": ["paid"]}]}, None, False),
+    ({}, {"model_group_alias": {"free": "paid"}}, None, False),
+    ({}, {"context_window_fallbacks": [{"free": ["paid"]}]}, None, False),
+    ({}, {}, ["gpt-4o"], False),
+], ids=["plain", "deployment-fallbacks", "silent-model", "prefixed-key", "alias", "context", "module-wide"])
+def test_the_live_router_settings_decide_the_exemption(monkeypatch, params, router, module, exempt) -> None:
+    monkeypatch.setenv("LOCI_LOCAL_PROVIDERS", "ollama")
+    live = SimpleNamespace(model_list=[_deployment("free", **params), _deployment("paid", "openai/x", 1e-6)],
+                           num_retries=0, **router)
+    monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", SimpleNamespace(llm_router=live))
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(model_fallbacks=module))
+    assert _litellm_catalog().only_free_local("free") is exempt
