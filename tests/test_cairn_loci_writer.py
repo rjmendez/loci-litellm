@@ -1,0 +1,151 @@
+"""Cairn facts -> Loci findings: model_asserted facts in dependency order, default-deny for restricted runs,
+a ledger for idempotency, graded findings only with a real tier."""
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+
+import pytest
+
+from loci_litellm import cairn_loci_writer as w
+
+
+class Recorder:
+    """Recording store: returns finding ids F1, F2, ... and keeps every call's kwargs."""
+
+    def __init__(self):
+        self.calls = []
+        self.resolved = []
+
+    def store(self, **kw):
+        self.calls.append(kw)
+        return f"F{len(self.calls)}"
+
+    def resolve(self, **kw):
+        self.resolved.append(kw)
+
+
+def make_db(path, a="A", b="B"):
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        create table facts (id text, project_id text, description text);
+        create table intents (id text, project_id text, to_fact_id text, creator text, worker text);
+        create table intent_sources (intent_id text, project_id text, fact_id text);
+    """)
+    conn.executemany("insert into facts values (?,?,?)", [
+        ("origin", "p", "ctx"), ("goal", "p", "g"), ("f2", "p", b), ("f1", "p", a)])
+    conn.executemany("insert into intents values (?,?,?,?,?)", [
+        ("i1", "p", "f1", "worker", "cc-explore"), ("i2", "p", "f2", "worker", "cc-explore")])
+    conn.executemany("insert into intent_sources values (?,?,?)", [("i2", "p", "f1"), ("i1", "p", "origin")])
+    conn.commit()
+    conn.close()
+    return str(path)
+
+
+@pytest.fixture
+def env(tmp_path):
+    db = make_db(tmp_path / "c.sqlite")
+    manifest = tmp_path / "m.json"
+    manifest.write_text(json.dumps({"project": "p", "shareable": True}))
+    return tmp_path, db, str(manifest), str(tmp_path / "ledger.json")
+
+
+def go(env, rec, **kw):
+    _, db, manifest, ledger = env
+    return w.run(db, "p", manifest, ledger, rec.store, resolve=rec.resolve, **kw)
+
+
+def test_dry_run_stores_nothing_and_plans_two_facts(env):
+    rec = Recorder()
+    summary = go(env, rec, dry_run=True)
+    assert rec.calls == [] and summary["stored"] == ["f1", "f2"]
+    assert not (env[0] / "ledger.json").exists()
+
+
+def test_facts_go_in_dependency_order_with_lineage_and_model_asserted(env):
+    rec = Recorder()
+    go(env, rec)
+    assert [c["source"] for c in rec.calls] == ["cairn:p/f1", "cairn:p/f2"]
+    assert rec.calls[0]["derived_from"] is None and rec.calls[1]["derived_from"] == ["F1"]
+    assert {c["evidence_provenance_tier"] for c in rec.calls} == {"model_asserted"}
+    assert rec.calls[1]["metadata"]["cairn"]["source_fact_ids"] == ["f1"]
+    assert rec.calls[0]["investigation_id"] == "cairn-trials"
+
+
+def test_rerun_stores_nothing_and_the_key_is_stable(env):
+    rec = Recorder()
+    go(env, rec)
+    again = go(env, rec)
+    assert len(rec.calls) == 2 and again["existing"] == ["f1", "f2"] and again["stored"] == []
+    want = hashlib.sha256(("p|f1|" + hashlib.sha256(b"A").hexdigest() + "|ungraded").encode()).hexdigest()[:32]
+    assert rec.calls[0]["metadata"]["cairn"]["idempotency_key"] == want == w.fact_key("p", "f1", "A")
+
+
+def test_a_changed_description_stores_again_and_supersedes_the_old_finding(env):
+    rec = Recorder()
+    go(env, rec)
+    make_db_path = env[1]
+    conn = sqlite3.connect(make_db_path)
+    conn.execute("update facts set description='A2' where id='f1'")
+    conn.commit()
+    conn.close()
+    summary = go(env, rec)
+    assert summary["stored"] == ["f1"] and summary["superseded"] == ["f1"]
+    assert rec.resolved == [{"finding_id": "F1", "resolution": "superseded"}]
+    assert rec.calls[2]["text"] == "A2"
+
+
+def test_a_graded_fact_gets_a_second_finding_that_cites_the_first(env):
+    rec = Recorder()
+    go(env, rec, grades={"f1": {"tier": "deterministic_derived", "quality": 1.0}})
+    grade = rec.calls[2]
+    assert (grade["evidence_provenance_tier"], grade["numeric_confidence"], grade["derived_from"]) == \
+        ("deterministic_derived", 1.0, ["F1"])
+    assert rec.calls[0]["evidence_provenance_tier"] == "model_asserted"       # the fact itself is never upgraded
+    assert len(rec.calls) == 3
+    go(env, rec, grades={"f1": {"tier": "deterministic_derived", "quality": 1.0}})
+    assert len(rec.calls) == 3                                                # grade written once
+
+
+def test_tool_verified_needs_receipts_and_passes_with_them(env):
+    rec = Recorder()
+    with pytest.raises(ValueError, match="needs receipt_ids"):
+        go(env, rec, grades={"f1": {"tier": "tool_verified", "quality": 1.0}})
+    assert rec.calls == []
+    go(env, rec, grades={"f1": {"tier": "tool_verified", "quality": 1.0, "receipt_ids": ["r1"]}})
+    assert rec.calls[2]["metadata"]["cairn_grade"]["receipt_ids"] == ["r1"]
+
+
+def test_an_unknown_grade_tier_is_refused(env):
+    with pytest.raises(ValueError, match="must be one of"):
+        go(env, Recorder(), grades={"f1": {"tier": "model_asserted", "quality": 1.0}})
+
+
+def test_a_restricted_run_writes_nothing_and_a_shareable_one_does(env):
+    tmp, db, manifest, ledger = env
+    (tmp / "m.json").write_text(json.dumps({"project": "p", "shareable": False}))
+    rec = Recorder()
+    with pytest.raises(w.RestrictedRun, match="not marked shareable"):
+        go(env, rec)
+    assert rec.calls == []
+    (tmp / "m.json").write_text(json.dumps({"project": "p", "shareable": True}))
+    go(env, rec)
+    assert len(rec.calls) == 2
+
+
+def test_a_manifest_for_another_project_does_not_count(env):
+    tmp = env[0]
+    (tmp / "m.json").write_text(json.dumps({"project": "other", "shareable": True}))
+    with pytest.raises(w.RestrictedRun):
+        go(env, Recorder())
+
+
+def test_a_fact_with_a_secret_is_refused_before_any_write(tmp_path):
+    db = make_db(tmp_path / "c.sqlite", b="key sk-ant-api03-" + "A" * 40)
+    manifest = tmp_path / "m.json"
+    manifest.write_text(json.dumps({"project": "p", "shareable": True}))
+    rec = Recorder()
+    with pytest.raises(w.SecretInFact, match="fact f2"):
+        w.run(db, "p", str(manifest), str(tmp_path / "l.json"), rec.store)
+    assert rec.calls == []
