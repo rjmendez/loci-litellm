@@ -47,7 +47,7 @@ def _kwargs(*, stream=True, completion_tokens=12, session=SESSION_RAW, tools=Tru
            "model_parameters": {"max_tokens": max_tokens} if max_tokens else {}}
     slo.update(slo_extra)
     optional = {"tools": [{"type": "function", "function": {"name": "f"}}]} if tools else {}
-    params_meta = {"loci_task_class": "chat", "loci_client_id": "client-a",
+    params_meta = {"loci_task_class": "chat",
                    "loci_prefix_hash": "0123456789abcdef", "loci_grounding_status": "grounded"}
     params_meta.update(meta or {})
     return {"standard_logging_object": slo, "litellm_params": {"metadata": params_meta},
@@ -78,7 +78,7 @@ def test_a_streamed_call_row_carries_exactly_the_new_keys(monkeypatch: pytest.Mo
         "task_class": "chat",
         "prefix_hash": "0123456789ab",
         "max_tokens": 4096,
-        "client_id": "client-a",
+        "client_id": "",
         "config_hash": "abcdef012345",
         "cache_regime": "regime-b",
         "finish_reason": "stop",
@@ -122,7 +122,7 @@ def test_the_row_grows_by_at_most_200_bytes() -> None:
     old = {k: v for k, v in row.items() if k not in NEW_FIELDS}
     size = lambda r: len(json.dumps(r, separators=(",", ":"), sort_keys=True))   # noqa: E731
     grown = size(row) - size(old)
-    assert grown == 193
+    assert grown == 185
     assert grown <= 200
     # the suspect flag is written only when true, and is the one case that goes past the 200 byte budget
     suspect = _row(_kwargs(stream=True, completion_tokens=0), response=_resp(content=""))
@@ -296,8 +296,25 @@ def test_a_loci_client_the_governor_did_not_set_is_not_trusted(monkeypatch: pyte
     assert _row(_kwargs(meta=meta))["client_id"] == ""
 
 
-def test_an_explicit_client_id_label_wins_over_the_governors_client(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("key", ["loci_client_id", "client_id"])
+def test_a_caller_supplied_client_label_never_becomes_the_client_id(monkeypatch: pytest.MonkeyPatch, key: str) -> None:
+    monkeypatch.setattr(client_keys, "_ATTESTED", client_keys._ATTESTED.__class__())
+    client_keys.attest("gov-1", "anonymous")
+    row = _row(_kwargs(meta={key: "hermes", "loci_client": "anonymous", "loci_governor_id": "gov-1"}))
+    assert (row["client_id"], row["client_label_claimed"]) == ("anonymous", "hermes")
+
+
+def test_without_a_claimed_label_there_is_no_claimed_column(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(client_keys, "_ATTESTED", client_keys._ATTESTED.__class__())
     client_keys.attest("gov-1", "hermes")
-    row = _row(_kwargs(meta={"loci_client_id": "client-a", "loci_client": "hermes", "loci_governor_id": "gov-1"}))
-    assert row["client_id"] == "client-a"
+    row = _row(_kwargs(meta={"loci_client": "hermes", "loci_governor_id": "gov-1"}))
+    assert row["client_id"] == "hermes"
+    assert "client_label_claimed" not in row
+
+
+def test_the_attested_client_is_read_from_litellm_metadata_on_messages_routes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(client_keys, "_ATTESTED", client_keys._ATTESTED.__class__())
+    client_keys.attest("gov-2", "hermes")
+    kw = _kwargs(meta={"user_id": "u-1"})
+    kw["litellm_params"]["litellm_metadata"] = {"loci_client": "hermes", "loci_governor_id": "gov-2"}
+    assert _row(kw)["client_id"] == "hermes"

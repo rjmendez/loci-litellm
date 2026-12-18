@@ -579,3 +579,95 @@ def test_a_loci_client_written_by_the_caller_is_not_attested(monkeypatch: pytest
     assert client_keys.attested_client({"loci_client": "svc_a"}) is None
     assert client_keys.attested_client({"loci_client": "svc_a", "loci_governor_id": "guessed"}) is None
     assert client_keys.attested_client({"loci_client": "x", "loci_governor_id": "real-id"}) == "svc_a"
+
+
+def test_a_rejected_call_is_never_attested(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from loci_litellm import client_keys
+    monkeypatch.setattr(client_keys, "_ATTESTED", client_keys._ATTESTED.__class__())
+    c = caps(prompt_tokens_max=10)
+    g = make_governor(tmp_path, RecordingStore(), c, cat=cat(), env=trusted(c, clients=CLIENTS))
+    data = as_client(body(CHEAP, tokens=1000), "svc_a", SECRET_A)    # nothing cheaper to downgrade to
+
+    rejection = g.process(data)
+
+    assert isinstance(rejection, GovernorRejection) and rejection.status_code == 413
+    assert len(client_keys._ATTESTED) == 0
+    assert client_keys.attested_client(data["metadata"]) is None
+
+
+def test_thousands_of_rejected_calls_do_not_evict_an_in_flight_attestation(tmp_path: Path,
+                                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    from loci_litellm import client_keys
+    monkeypatch.setattr(client_keys, "_ATTESTED", client_keys._ATTESTED.__class__())
+    open_caps = caps()
+    g_ok = make_governor(tmp_path, RecordingStore(), open_caps, cat=cat(), env=trusted(open_caps, clients=CLIENTS))
+    in_flight = as_client(body(PREMIUM, tokens=1000), "svc_a", SECRET_A)
+    assert g_ok.process(in_flight) is None
+    tight = caps(prompt_tokens_max=10)
+    g_reject = make_governor(tmp_path, RecordingStore(), tight, cat=cat(), env=trusted(tight, clients=CLIENTS))
+
+    for _ in range(client_keys._ATTESTED_MAX + 100):
+        assert g_reject.process(as_client(body(CHEAP, tokens=1000), "svc_a", SECRET_A)) is not None
+
+    assert client_keys.attested_client(in_flight["metadata"]) == "svc_a"
+
+
+def test_the_attestation_table_is_least_recently_used(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loci_litellm import client_keys
+    for touch, expected in ((True, "first"), (False, None)):
+        monkeypatch.setattr(client_keys, "_ATTESTED", client_keys._ATTESTED.__class__())
+        client_keys.attest("id-0", "first")
+        for i in range(1, client_keys._ATTESTED_MAX):
+            client_keys.attest(f"id-{i}", "other")
+        if touch:
+            assert client_keys.attested_client({"loci_governor_id": "id-0"}) == "first"
+        client_keys.attest("id-new", "other")          # one past the cap: the least recently used entry goes
+        assert client_keys.attested_client({"loci_governor_id": "id-0"}) == expected
+
+
+def test_an_exempt_call_drops_a_caller_supplied_governor_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from loci_litellm import client_keys
+    monkeypatch.setattr(client_keys, "_ATTESTED", client_keys._ATTESTED.__class__())
+    client_keys.attest("someone-elses-id", "svc_a")
+    c = caps()
+    g = make_governor(tmp_path, RecordingStore(), c, cat=cat(), env=trusted(c, clients=CLIENTS))
+    exempt = body(PREMIUM, tokens=10)
+    exempt["metadata"] = {"loci_governor_id": "someone-elses-id"}
+    normal = body(PREMIUM, tokens=10)
+    normal["metadata"] = {"loci_governor_id": "someone-elses-id"}
+
+    assert g.process(exempt, "health") is None
+    assert g.process(normal, "acompletion") is None
+
+    assert "loci_governor_id" not in exempt["metadata"]
+    assert client_keys.attested_client(exempt["metadata"]) is None
+    assert normal["metadata"]["loci_governor_id"] != "someone-elses-id"
+    assert client_keys.attested_client(normal["metadata"]) == "anonymous"
+
+
+@pytest.mark.asyncio
+async def test_on_litellm_metadata_routes_the_bookkeeping_goes_to_litellm_metadata(tmp_path: Path,
+                                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    # /v1/messages and /responses keep the proxy's metadata in `litellm_metadata`; `metadata` is the provider's.
+    from loci_litellm import client_keys
+    monkeypatch.setattr(client_keys, "_ATTESTED", client_keys._ATTESTED.__class__())
+    c = caps()
+    store = RecordingStore()
+    g = make_governor(tmp_path, store, c, cat=cat(), env=trusted(c, clients=CLIENTS))
+    messages = as_client(body(PREMIUM, tokens=1000), "svc_a", SECRET_A)
+    messages["metadata"] = {"user_id": "u-1"}
+    messages["litellm_metadata"] = {"requester_ip_address": "10.0.0.5"}
+    chat = as_client(body(PREMIUM, tokens=1000), "svc_a", SECRET_A)
+
+    assert g.process(messages) is None
+    assert g.process(chat) is None
+
+    assert messages["metadata"] == {"user_id": "u-1"}
+    lm = messages["litellm_metadata"]
+    assert (lm["loci_client"], client_keys.attested_client(lm)) == ("svc_a", "svc_a")
+    assert (chat["metadata"]["loci_client"], client_keys.attested_client(chat["metadata"])) == ("svc_a", "svc_a")
+    cb = LociGovernor(g)
+    kwargs = {"litellm_params": {"metadata": {"user_id": "u-1"}, "litellm_metadata": lm},
+              "standard_logging_object": {"response_cost": 0.5}}
+    await cb.async_log_success_event(kwargs, None, None, None)
+    assert store.settlements == [(lm["loci_governor_id"], D("0.5"), True)]

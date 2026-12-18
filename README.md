@@ -132,7 +132,7 @@ Read once at import (restart to change) unless marked "per call". Defaults are t
 | `LOCI_MEM_EMBED_TIMEOUT` | `3.0` | Seconds for the writer's embedding request. Per call. |
 | `LOCI_MEM_QDRANT_TIMEOUT` | `2.0` | Seconds for the writer's upsert. Per call. |
 | `LOCI_CB_FAILURE_THRESHOLD` | `5` | Consecutive transient failures before a model group's circuit opens (no time window). |
-| `LOCI_COST_LEDGER_FILE` | `[cost] ledger_file`, else `~/.loci/litellm_cost_ledger.jsonl` | Ledger path. Rows hold `agent`, `key_alias` and `client_id`; treat as sensitive. Since 2026-12-18 `client_id` falls back to the client the governor verified for the call (`anonymous` for a caller without a valid secret) when no `loci_client_id` label is set; before that it was empty on every governor-processed row. A `loci_client` the caller wrote into the body is never used. Per call. |
+| `LOCI_COST_LEDGER_FILE` | `[cost] ledger_file`, else `~/.loci/litellm_cost_ledger.jsonl` | Ledger path. Rows hold `agent`, `key_alias`, `client_id` and `client_label_claimed`; treat as sensitive. Since 2026-12-18 `client_id` is only the client the governor verified for the call (`anonymous` for a caller without a valid secret, empty when the governor did not process the call); nothing the caller writes can set it. Before that it was the caller-supplied `loci_client_id` label and was empty on every live row. A caller-supplied `loci_client_id` / `client_id` label now goes to `client_label_claimed` (unverified; written only when present). Per call. |
 | `LOCI_COST_LEDGER_MAX_BYTES` | `50000000` | At this size the ledger is renamed to `<file>.1` (replacing an older one) and a new one starts. `0` disables rotation. Per call. |
 | `LOCI_COST_LEDGER_DISABLED` | unset | `1` stops the ledger once registered. Per call. |
 | `LOCI_CONFIG_HASH` | unset | Label written to the ledger as `config_hash` (first 12 characters). Unset: a hash of the file named by `CONFIG_FILE_PATH`, re-read when its size or mtime changes; empty if neither is usable. Per call. |
@@ -235,6 +235,7 @@ rotation), `STOP`, `PAUSE`, `envelope.toml`, `envelope.pin` and `audit/`.
 | `LOCI_GOVERNOR` | `observe` (default; anything other than `enforce` is observe) or `enforce`. `enforce` takes effect only if the owner envelope is present, pinned and has `[governor] enforce = true`. |
 | `LOCI_GOVERNOR_DIR` | State directory (above). Also holds `policy_violations.jsonl` (caller-policy refusals). |
 | `LOCI_POLICY_EXTRA_MODELS` | unset | Comma-separated model names allowed for the verified `hermes` caller in addition to the live router's deployment names (`caller_policy`). Per call. |
+| `LOCI_POLICY_RECALL_PATTERNS` | built-in list (`remember`, `recall`, `earlier`, ...) | `||`-separated, case-insensitive substrings of the newest user turn that make `caller_policy` force the memory tool for the verified caller. Set but empty: no pattern forces it. Per call. |
 | `LOCI_GOVERNOR_LEDGER` | Cost ledger used to seed the counter (default: the cost ledger's own path). |
 | `LOCI_GOVERNOR_OWNER_KEY_FILE` | File with the owner's HMAC key; a matching signed `envelope_pin` entry in the audit chain accepts an envelope whose hash differs from the pin file. |
 

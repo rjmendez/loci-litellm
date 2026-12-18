@@ -50,7 +50,7 @@ from zoneinfo import ZoneInfo
 from litellm.integrations.custom_logger import CustomLogger
 from loci_litellm.audit_chain import AuditChain, AuditUnavailable
 from loci_litellm.capability_gate import needs_tools
-from loci_litellm.client_keys import LEASE_HEADER, attest, identify
+from loci_litellm.client_keys import LEASE_HEADER, attest, forget, identify
 from loci_litellm.envelope import Caps, EnvelopeState, EnvelopeWatcher
 
 logger = logging.getLogger("loci_litellm.governor")
@@ -972,6 +972,24 @@ def _metadata(data: dict) -> dict:
     return metadata
 
 
+def _bookkeeping(data: dict) -> dict:
+    """Where the governor writes its per-call fields. On routes where the proxy keeps its own metadata in
+    `litellm_metadata` (/v1/messages, /responses, batches, files: LiteLLM `LITELLM_METADATA_ROUTES`), `metadata`
+    is the provider's request field and only `litellm_metadata` reaches the callbacks as proxy metadata."""
+    holder = data.get("litellm_metadata")
+    return holder if isinstance(holder, dict) else _metadata(data)
+
+
+def _bookkeeping_view(data: Any) -> Mapping:
+    if not isinstance(data, dict):
+        return {}
+    for key in ("litellm_metadata", "metadata"):
+        holder = data.get(key)
+        if isinstance(holder, dict) and holder.get("loci_governor_id"):
+            return holder
+    return {}
+
+
 def _headers(data: dict) -> dict:
     request = data.get("proxy_server_request")
     headers = request.get("headers") if isinstance(request, dict) else None
@@ -1088,6 +1106,9 @@ class Governor:
         Returns the rejection to raise, or None to let the request go on."""
         if not isinstance(data, dict):
             return None
+        for key in ("metadata", "litellm_metadata"):     # only an id this governor issues may stand in the request
+            if isinstance(data.get(key), dict):
+                data[key].pop("loci_governor_id", None)
         self._count("calls")
         if self._is_exempt(call_type):
             self._count("exempt")
@@ -1131,11 +1152,10 @@ class Governor:
 
     def _apply(self, data: dict, decision: Decision, req: Optional[Request], mode: str, call_id: str,
                now: float) -> Optional[GovernorRejection]:
-        metadata = _metadata(data)
+        metadata = _bookkeeping(data)
         rw = bool(req and req.rw)
         client = req.client if req else ANONYMOUS
         metadata["loci_client"] = client
-        attest(call_id, client)      # downstream callbacks trust loci_client only through this record
         if "client_unknown" in decision.notes:
             self._count("client_unknown")
             self._emit({"event": "client_unknown", "client": client, "mode": mode})
@@ -1175,12 +1195,14 @@ class Governor:
             metadata["loci_paused"] = True
         # Observe mode lets a would-block request through, but still books its spend (reservation, then actual).
         metadata["loci_governor_id"] = call_id
+        attest(call_id, client)      # downstream callbacks trust loci_client only through this record
         try:
             self._store.reserve(call_id, decision.reservation, now, client, decision.high_cost)
         except Exception as exc:
             self._count("fail_closed_events")
             logger.warning("loci governor: reservation failed: %r", exc)
             if mode == MODE_ENFORCE:
+                forget(call_id)
                 return GovernorRejection(503, "budget_gate_error", "the spend gate could not reserve",
                                          headers={"Retry-After": "30"})
         return None
@@ -1197,7 +1219,7 @@ class Governor:
         rejection = self.process(data, call_type)
         if rejection is not None or self._limiter is None:
             return rejection
-        metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+        metadata = _bookkeeping_view(data)
         call_id = metadata.get("loci_governor_id")
         if not call_id:
             return None                                   # exempt
@@ -1213,6 +1235,7 @@ class Governor:
             await self._limiter.acquire(str(call_id), keys)
         except ConcurrencyTimeout as exc:
             self.release(str(call_id))
+            forget(str(call_id))
             self._count("enforced_reject")
             self._store.record_denial("concurrency")
             self._emit({"event": "block", "code": "concurrency", "key": str(exc), "client": metadata.get("loci_client"),
@@ -1257,9 +1280,10 @@ def _message(decision: Decision) -> str:
 
 def _call_id_of(kwargs: Mapping[str, Any]) -> str:
     for source in (kwargs.get("litellm_params"), (kwargs.get("standard_logging_object") or {})):
-        metadata = source.get("metadata") if isinstance(source, Mapping) else None
-        if isinstance(metadata, Mapping) and metadata.get("loci_governor_id"):
-            return str(metadata["loci_governor_id"])
+        for key in ("litellm_metadata", "metadata"):
+            metadata = source.get(key) if isinstance(source, Mapping) else None
+            if isinstance(metadata, Mapping) and metadata.get("loci_governor_id"):
+                return str(metadata["loci_governor_id"])
     return ""
 
 
@@ -1311,8 +1335,7 @@ class LociGovernor(CustomLogger):
 
     async def async_post_call_failure_hook(self, request_data: dict, original_exception: Exception,
                                            user_api_key_dict: Any, traceback_str: Optional[str] = None) -> Any:
-        metadata = request_data.get("metadata") if isinstance(request_data, dict) else None
-        call_id = metadata.get("loci_governor_id") if isinstance(metadata, dict) else None
+        call_id = _bookkeeping_view(request_data).get("loci_governor_id")
         if call_id:
             self.governor.release(str(call_id))
         return None
