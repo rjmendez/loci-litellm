@@ -527,3 +527,27 @@ async def test_a_label_and_its_attestation_must_both_be_in_the_proxy_holder(url,
 
     assert cb.router.cells.posterior("arm-b", "unclassified", "-") == (2.0, 1.0)     # heuristic 1.0, no label
     assert cb.router.stats()["quality_labels"] == 0
+
+
+@pytest.mark.parametrize("url, expected", [(CHAT_URL, "anon"), (MESSAGES_URL, "ip:10.0.0.9")])
+def test_the_pre_call_caller_reads_only_the_routes_proxy_holder(url, expected) -> None:
+    # Chat route: the proxy's holder is `metadata` (a loopback peer, no identity); the body's `litellm_metadata`
+    # is the caller's and must not name it. Messages route (the twin): `litellm_metadata` is the holder.
+    data = {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "proxy_server_request": {"url": url, "headers": {}},
+            "metadata": {"requester_ip_address": "127.0.0.1"},
+            "litellm_metadata": {"requester_ip_address": "10.0.0.9"}}
+
+    assert cr.request_from_data(data).caller == expected
+
+
+@pytest.mark.parametrize("url, expected", [
+    ("http://127.0.0.1:4000/v1/threads/th_1/runs", "litellm_metadata"),
+    ("http://127.0.0.1:4000/v1/assistants", "litellm_metadata"),
+    (CHAT_URL, "metadata"),
+])
+def test_thread_and_assistant_routes_hold_the_proxy_fields_in_litellm_metadata(url, expected) -> None:
+    from loci_litellm import proxy_meta
+
+    container = {"proxy_server_request": {"url": url}, "metadata": {}, "litellm_metadata": {}}
+    assert proxy_meta.holder_key(container) == expected
