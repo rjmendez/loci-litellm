@@ -2,7 +2,10 @@
 
 A request that carries tool definitions or tool turns gets a `!<tag>` request tag for each tag in
 LOCI_GATE_TOOLS_EXCLUDE_TAGS; a request with image content parts gets one for each tag in
-LOCI_GATE_IMAGES_EXCLUDE_TAGS (comma-separated). With router tag filtering on and the unsuitable
+LOCI_GATE_IMAGES_EXCLUDE_TAGS; a request that asks for reasoning (`reasoning_effort` other than "none",
+`thinking` that is not disabled, or Ollama's `think`) gets one for each tag in LOCI_GATE_REASONING_EXCLUDE_TAGS
+(all comma-separated). Tag a deployment by what it measurably lacks (`no-tools`, `no-thinking`, `text-only`),
+so a request reaches every deployment that can serve it, instead of dropping the parameter or failing over. With router tag filtering on and the unsuitable
 deployments tagged, the router then skips those deployments.
 
 No tags are configured by default, so the gate does nothing until you decide which deployments lack which
@@ -50,9 +53,25 @@ def needs_images(data: dict) -> bool:
     return False
 
 
+def needs_reasoning(data: dict) -> bool:
+    effort = data.get("reasoning_effort")
+    if isinstance(effort, str) and effort.strip() and effort.strip().lower() != "none":
+        return True
+    if isinstance(effort, dict) and str(effort.get("effort", "")).strip().lower() not in ("", "none"):
+        return True
+    thinking = data.get("thinking")
+    if isinstance(thinking, dict) and str(thinking.get("type", "")).lower() not in ("", "disabled"):
+        return True
+    if thinking is True:
+        return True
+    think = data.get("think")
+    return think is True or (isinstance(think, str) and think.strip().lower() in ("low", "medium", "high"))
+
+
 _RULES = (
     ("tools", "LOCI_GATE_TOOLS_EXCLUDE_TAGS", needs_tools),
     ("images", "LOCI_GATE_IMAGES_EXCLUDE_TAGS", needs_images),
+    ("reasoning", "LOCI_GATE_REASONING_EXCLUDE_TAGS", needs_reasoning),
 )
 
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from loci_litellm.capability_gate import LociCapabilityGate, needs_images, needs_tools
+from loci_litellm.capability_gate import LociCapabilityGate, needs_images, needs_reasoning, needs_tools
 
 TOOL = {"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}
 IMAGE_MESSAGE = {"role": "user", "content": [{"type": "text", "text": "what is this"},
@@ -12,7 +12,8 @@ IMAGE_MESSAGE = {"role": "user", "content": [{"type": "text", "text": "what is t
 
 @pytest.fixture(autouse=True)
 def _env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in ("LOCI_CAPABILITY_GATE_DISABLED", "LOCI_GATE_TOOLS_EXCLUDE_TAGS", "LOCI_GATE_IMAGES_EXCLUDE_TAGS"):
+    for name in ("LOCI_CAPABILITY_GATE_DISABLED", "LOCI_GATE_TOOLS_EXCLUDE_TAGS", "LOCI_GATE_IMAGES_EXCLUDE_TAGS",
+                 "LOCI_GATE_REASONING_EXCLUDE_TAGS"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -80,3 +81,56 @@ async def test_the_off_switch(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LOCI_GATE_TOOLS_EXCLUDE_TAGS", "local")
     monkeypatch.setenv("LOCI_CAPABILITY_GATE_DISABLED", "1")
     assert "metadata" not in await _run({"tools": [TOOL]})
+
+
+@pytest.mark.parametrize("body", [
+    {"reasoning_effort": "high"},
+    {"reasoning_effort": "low"},
+    {"reasoning_effort": {"effort": "medium"}},
+    {"thinking": {"type": "enabled", "budget_tokens": 2048}},
+    {"thinking": {"type": "adaptive"}},
+    {"thinking": True},
+    {"think": True},
+    {"think": "high"},
+])
+def test_reasoning_requests_are_detected(body: dict) -> None:
+    assert needs_reasoning({"messages": [], **body}) is True
+
+
+@pytest.mark.parametrize("body", [
+    {},
+    {"reasoning_effort": "none"},
+    {"reasoning_effort": ""},
+    {"reasoning_effort": None},
+    {"thinking": {"type": "disabled"}},
+    {"thinking": False},
+    {"think": False},
+    {"think": "off"},
+])
+def test_requests_without_reasoning_are_not_detected(body: dict) -> None:
+    assert needs_reasoning({"messages": [], **body}) is False
+
+
+@pytest.mark.asyncio
+async def test_a_reasoning_request_skips_deployments_without_thinking(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LOCI_GATE_REASONING_EXCLUDE_TAGS", "no-thinking")
+    data = await _run({"model": "g", "reasoning_effort": "high", "messages": [{"role": "user", "content": "hi"}]})
+    assert data["metadata"]["tags"] == ["!no-thinking"]
+    assert data["metadata"]["loci_capability_gate"] == "reasoning"
+    assert data["reasoning_effort"] == "high"
+
+
+@pytest.mark.asyncio
+async def test_a_request_without_reasoning_reaches_deployments_without_thinking(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LOCI_GATE_REASONING_EXCLUDE_TAGS", "no-thinking")
+    data = await _run({"model": "g", "reasoning_effort": "none", "messages": [{"role": "user", "content": "hi"}]})
+    assert "metadata" not in data
+
+
+@pytest.mark.asyncio
+async def test_tools_and_reasoning_together_get_both_tag_sets(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LOCI_GATE_TOOLS_EXCLUDE_TAGS", "no-tools")
+    monkeypatch.setenv("LOCI_GATE_REASONING_EXCLUDE_TAGS", "no-thinking")
+    data = await _run({"tools": [TOOL], "thinking": {"type": "enabled", "budget_tokens": 1024}, "messages": []})
+    assert data["metadata"]["tags"] == ["!no-tools", "!no-thinking"]
+    assert data["metadata"]["loci_capability_gate"] == "tools,reasoning"
