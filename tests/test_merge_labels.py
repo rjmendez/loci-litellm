@@ -789,3 +789,25 @@ def test_a_forged_holder_claim_behind_a_spoofed_url_is_not_attested(chat_route, 
             "metadata": {**(CHAT_ROUTE if chat_route else {}), "session_id": MERGED_SESSION},
             "litellm_metadata": {**MESSAGES_ROUTE, "loci_governor_id": "gov-sp"}}
     assert cr.request_from_data(data).attested == expected
+
+
+# --- review fixes 3 (round 3): a consumed decision is gone ---------------------------------------------------
+
+@pytest.mark.parametrize("governor_id", ["gov-owner", ""])     # an attested outcome, and one with no attestation
+def test_a_second_outcome_for_the_same_call_does_not_inherit_the_decision_again(monkeypatch, governor_id) -> None:
+    # A retry or fallback reports a second outcome under the same litellm_call_id. The first outcome takes the
+    # decision (the twin); the decision is then consumed, so the second keeps only what it carries itself.
+    monkeypatch.setenv("LOCI_ROUTER_SHADOW", "1")
+    client_keys.attest("gov-owner", "hermes")
+    callback = LociColonyRouter(make_router(Clock()))
+    decision = callback.router.decide(RouteRequest(requested="arm-a", session_id=MERGED_SESSION, task_class="build",
+                                                   tier="t2", call_id="collide", attested="hermes"))
+
+    first = _attested_outcome(callback, governor_id, "")
+    second = _attested_outcome(callback, governor_id, "")
+
+    assert first == {"attested_client": "hermes", "session_hash": MERGED_HASH, "task_class": "build", "tier": "t2",
+                     "decision_id": decision.decision_id}
+    assert second == {"attested_client": "hermes" if governor_id else "", "session_hash": "",
+                      "task_class": "unclassified", "tier": "-", "decision_id": None}
+    assert callback.router.stats()["unmatched_outcomes"] == 1
