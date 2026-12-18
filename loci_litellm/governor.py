@@ -937,6 +937,9 @@ class ConcurrencyLimiter:
                 self._give_back(key)
             raise
 
+    def holds(self, call_id: str) -> bool:
+        return call_id in self._held
+
     def release(self, call_id: str) -> bool:
         held = self._held.pop(call_id, None)
         if held is None:
@@ -1264,6 +1267,18 @@ class Governor:
         if final and self._limiter is not None:
             self._limiter.release(call_id)
 
+    def holds(self, call_id: str) -> bool:
+        """True while `call_id` is a call this governor issued and has not finished: its reservation or its
+        concurrency slot is still held."""
+        if self._limiter is not None and self._limiter.holds(call_id):
+            return True
+        try:
+            return self._store.reserved(call_id) is not None
+        except Exception as exc:
+            self._count("settle_errors")
+            logger.warning("loci governor: could not look up %s: %r", call_id, exc)
+            return False
+
     def release(self, call_id: str) -> None:
         """The call is over without a cost to book: give back its reservation and its concurrency slot."""
         try:
@@ -1280,11 +1295,26 @@ def _message(decision: Decision) -> str:
     return f"request refused by the spend governor: {decision.code}{cap}"
 
 
-def _call_id_of(kwargs: Mapping[str, Any]) -> str:
+def _call_id_of(kwargs: Mapping[str, Any], holds: Callable[[str], bool]) -> str:
+    """The governor id of a finished call, or "".
+
+    The route's holder (and the standard logging object) is read first, as LiteLLM fills it on the main routes.
+    On a pass-through route (/anthropic/v1/messages, /bedrock/..., /openai/v1/responses) LiteLLM puts every
+    metadata key into `litellm_params.metadata` while the route names `litellm_metadata`, which is absent
+    (`init_kwargs_for_pass_through_endpoint`), so both fields are searched next. An id found there counts only
+    when `holds` says the governor still has it in flight: `Governor.process` pops every caller-supplied id at
+    pre-call, so a live id there can only be the governor's own."""
+    params = kwargs.get("litellm_params")
     slo = kwargs.get("standard_logging_object")
-    for metadata in (proxy_meta.holder(kwargs.get("litellm_params")), slo.get("metadata") if isinstance(slo, Mapping) else None):
+    for metadata in (proxy_meta.holder(params), slo.get("metadata") if isinstance(slo, Mapping) else None):
         if isinstance(metadata, Mapping) and metadata.get("loci_governor_id"):
             return str(metadata["loci_governor_id"])
+    if isinstance(params, Mapping):
+        for key in ("metadata", "litellm_metadata"):
+            metadata = params.get(key)
+            call_id = metadata.get("loci_governor_id") if isinstance(metadata, Mapping) else None
+            if call_id and holds(str(call_id)):
+                return str(call_id)
     return ""
 
 
@@ -1326,12 +1356,12 @@ class LociGovernor(CustomLogger):
         return None
 
     async def async_log_success_event(self, kwargs: dict, response_obj: Any, start_time: Any, end_time: Any) -> None:
-        call_id = _call_id_of(kwargs)
+        call_id = _call_id_of(kwargs, self.governor.holds)
         if call_id:
             self.governor.settle(call_id, _cost_of(kwargs), final=True)
 
     async def async_log_failure_event(self, kwargs: dict, response_obj: Any, start_time: Any, end_time: Any) -> None:
-        call_id = _call_id_of(kwargs)
+        call_id = _call_id_of(kwargs, self.governor.holds)
         if call_id:
             self.governor.settle(call_id, _cost_of(kwargs) or Decimal(0), final=False)
 
