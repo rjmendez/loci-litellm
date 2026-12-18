@@ -25,6 +25,12 @@ def _fresh_attestations(monkeypatch) -> None:
     monkeypatch.setattr(client_keys, "_ATTESTED", OrderedDict())
 
 
+# LiteLLM writes its own route (the ASGI scope path) into the field it uses for the proxy's metadata; only that
+# field is trusted (proxy_meta.trusted).
+CHAT_ROUTE = {"user_api_key_request_route": "/chat/completions"}
+MESSAGES_ROUTE = {"user_api_key_request_route": "/v1/messages"}
+
+
 def deployment(name: str, provider: str) -> dict:
     info = {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002}
     return {"model_name": name, "litellm_params": {"model": f"{provider}/{name}-impl"}, "model_info": info}
@@ -504,7 +510,7 @@ def test_rows_record_the_governor_attested_client(monkeypatch) -> None:
     monkeypatch.setenv("LOCI_ROUTER_SHADOW", "1")
     client_keys.attest("gov-attest-1", "hermes")
     data = {"model": "arm-a", "litellm_call_id": "att-1",
-            "metadata": {"loci_governor_id": "gov-attest-1", "session_id": MERGED_SESSION}}
+            "metadata": {**CHAT_ROUTE, "loci_governor_id": "gov-attest-1", "session_id": MERGED_SESSION}}
     assert cr.request_from_data(data).attested == "hermes"
     router = make_router(Clock())
     router.decide(cr.request_from_data(data))
@@ -529,7 +535,7 @@ def test_an_outcome_without_a_decision_takes_the_attestation_from_its_own_metada
     reply = type("R", (), {"choices": [type("C", (), {"message": type("M", (), {"content": "ok", "tool_calls": None})(),
                                                         "finish_reason": "stop"})()]})()
     for call_id, meta in (("o-att", {"loci_governor_id": "gov-attest-2"}), ("o-claim", {"loci_client": "bma-offload"})):
-        kwargs = {"litellm_call_id": call_id, "litellm_params": {"metadata": {"model_group": "arm-a", **meta}}}
+        kwargs = {"litellm_call_id": call_id, "litellm_params": {"metadata": {**CHAT_ROUTE, "model_group": "arm-a", **meta}}}
         asyncio.run(callback.async_log_success_event(kwargs, reply, None, None))
     assert [(r["call_id"], r["attested_client"]) for r in callback.router.recorder.rows()] == [
         ("o-att", "bma-offload"), ("o-claim", "")]
@@ -633,7 +639,10 @@ def test_the_pre_call_attestation_reads_only_the_routes_proxy_holder(url, expect
     # On a chat route `litellm_metadata` is the caller's field: an attested id copied into it is not the call's.
     client_keys.attest("gov-h1", "hermes")
     data = {"model": "arm-a", "proxy_server_request": {"url": url, "headers": {}},
-            "metadata": {"session_id": MERGED_SESSION}, "litellm_metadata": {"loci_governor_id": "gov-h1"}}
+            "metadata": {**CHAT_ROUTE, "session_id": MERGED_SESSION},
+            "litellm_metadata": {**(MESSAGES_ROUTE if url == MESSAGES_URL else {}), "loci_governor_id": "gov-h1"}}
+    if url == MESSAGES_URL:
+        del data["metadata"]["user_api_key_request_route"]        # the provider's field on /v1/messages
     assert cr.request_from_data(data).attested == expected
 
 
@@ -644,8 +653,9 @@ def test_the_outcome_attestation_reads_only_the_routes_proxy_holder(url, expecte
     callback = LociColonyRouter(make_router(Clock()))
     kwargs = {"litellm_call_id": "o-h2", "litellm_params": {
         "proxy_server_request": {"url": url, "headers": {}},
-        "metadata": {"model_group": "arm-a"},
-        "litellm_metadata": {"model_group": "arm-a", "loci_governor_id": "gov-h2"}}}
+        "metadata": {**({} if url == MESSAGES_URL else CHAT_ROUTE), "model_group": "arm-a"},
+        "litellm_metadata": {**(MESSAGES_ROUTE if url == MESSAGES_URL else {}), "model_group": "arm-a",
+                             "loci_governor_id": "gov-h2"}}}
     asyncio.run(callback.async_log_success_event(kwargs, _reply(), None, None))
     assert [(r["call_id"], r["attested_client"]) for r in callback.router.recorder.rows()] == [("o-h2", expected)]
 
@@ -663,7 +673,8 @@ def test_an_outcome_attested_anonymous_does_not_inherit_the_decisions_attestatio
     callback = LociColonyRouter(make_router(Clock()))
     callback.router.decide(RouteRequest(requested="arm-a", session_id=MERGED_SESSION, task_class="build",
                                         call_id="shared-id", attested="hermes"))
-    kwargs = {"litellm_call_id": "shared-id", "litellm_params": {"metadata": {"model_group": "arm-a", **outcome_meta}}}
+    kwargs = {"litellm_call_id": "shared-id",
+              "litellm_params": {"metadata": {**CHAT_ROUTE, "model_group": "arm-a", **outcome_meta}}}
     asyncio.run(callback.async_log_success_event(kwargs, _reply(), None, None))
     outcome = callback.router.recorder.rows()[-1]
     assert (outcome["kind"], outcome["attested_client"], outcome["session_hash"]) == ("outcome", *expected)
@@ -726,3 +737,55 @@ def test_an_in_place_shrink_with_the_same_first_line_is_a_replacement(tmp_path: 
     write_labels(path, [label("R1"), label("R6", arm="arm-c")])
     assert os.stat(path).st_ino == ino
     assert (router.ingest_labels(), feed.replaced, feed.duplicate) == (1, 1, 1)
+
+
+# --- review fixes 3: an outcome attested as another client does not take the decision's session -----------
+
+def _attested_outcome(callback, governor_id: str, session: str) -> dict:
+    kwargs = {"litellm_call_id": "collide", "litellm_params": {"metadata": {
+        **CHAT_ROUTE, "model_group": "arm-a", "loci_governor_id": governor_id, "session_id": session}}}
+    asyncio.run(callback.async_log_success_event(kwargs, _reply(), None, None))
+    row = callback.router.recorder.rows()[-1]
+    return {k: row[k] for k in ("attested_client", "session_hash", "task_class", "tier", "decision_id")}
+
+
+@pytest.mark.parametrize("client, expected_session, inherits", [
+    ("bma-offload", UNMERGED_HASH, False),    # another real client reusing the call id: its own session, no inherit
+    ("hermes", MERGED_HASH, True),            # the twin: the decision's own client inherits its session and role
+])
+def test_an_outcome_attested_as_another_client_keeps_its_own_session(monkeypatch, client, expected_session,
+                                                                     inherits) -> None:
+    monkeypatch.setenv("LOCI_ROUTER_SHADOW", "1")
+    client_keys.attest("gov-out", client)
+    callback = LociColonyRouter(make_router(Clock()))
+    decision = callback.router.decide(RouteRequest(requested="arm-a", session_id=MERGED_SESSION, task_class="build",
+                                                   tier="t2", call_id="collide", attested="hermes"))
+    assert _attested_outcome(callback, "gov-out", UNMERGED_SESSION) == {
+        "attested_client": client, "session_hash": expected_session,
+        "task_class": "build" if inherits else "unclassified", "tier": "t2" if inherits else "-",
+        "decision_id": decision.decision_id if inherits else None}
+
+
+def test_a_colliding_outcome_leaves_the_decision_to_its_own_client(monkeypatch) -> None:
+    monkeypatch.setenv("LOCI_ROUTER_SHADOW", "1")
+    client_keys.attest("gov-other", "bma-offload")
+    client_keys.attest("gov-owner", "hermes")
+    callback = LociColonyRouter(make_router(Clock()))
+    decision = callback.router.decide(RouteRequest(requested="arm-a", session_id=MERGED_SESSION, task_class="build",
+                                                   tier="t2", call_id="collide", attested="hermes"))
+    _attested_outcome(callback, "gov-other", UNMERGED_SESSION)
+    assert _attested_outcome(callback, "gov-owner", "") == {
+        "attested_client": "hermes", "session_hash": MERGED_HASH, "task_class": "build", "tier": "t2",
+        "decision_id": decision.decision_id}
+
+
+@pytest.mark.parametrize("chat_route, expected", [(True, ""), (False, "hermes")])
+def test_a_forged_holder_claim_behind_a_spoofed_url_is_not_attested(chat_route, expected) -> None:
+    # A chat call (LiteLLM's route in `metadata`) with a Host-spoofed URL and a caller field that claims
+    # /v1/messages and carries an attested id: both fields claim themselves, nothing is attested. The twin is
+    # the honest /v1/messages call (no route in the provider's `metadata`).
+    client_keys.attest("gov-sp", "hermes")
+    data = {"model": "arm-a", "proxy_server_request": {"url": "http://127.0.0.1:4000/v1/messages?/chat/completions"},
+            "metadata": {**(CHAT_ROUTE if chat_route else {}), "session_id": MERGED_SESSION},
+            "litellm_metadata": {**MESSAGES_ROUTE, "loci_governor_id": "gov-sp"}}
+    assert cr.request_from_data(data).attested == expected

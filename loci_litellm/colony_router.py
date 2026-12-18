@@ -377,7 +377,7 @@ def request_from_data(data: Mapping) -> RouteRequest:
         first_turn=_first_turn(data),
         caller=caller_of(proxy_meta.trusted(data), headers),
         call_id=str(data.get("litellm_call_id") or ""),
-        attested=attested_name(proxy_meta.holder(data)),
+        attested=attested_name(proxy_meta.trusted(data)),
     )
 
 
@@ -1383,21 +1383,24 @@ class ColonyRouter:
         decision, else of `session_id` (an outcome whose decision this process never saw), so the merge
         labeller can credit the session's arms. `attested_client` is the client the governor verified for the
         outcome's own call: None when the outcome carries no attestation (then the decision's attestation and
-        session are inherited), "" when attested as nobody (final: neither is inherited)."""
+        session are inherited). An outcome attested otherwise ("" = nobody, or another client) than its decision
+        does not take that decision, which stays pending for its own call."""
         now = self.clock() if now is None else now
-        pending = self._pending.pop(call_id, None) if call_id else None
+        # The caller picks litellm_call_id (x-litellm-call-id), so an outcome may name another call's decision.
+        # The decision is this outcome's only when the outcome carries no attestation of its own (None) or the
+        # same one; otherwise it is left for its own call and the outcome keeps its own session, role and tier.
+        pending = self._pending.get(call_id) if call_id else None
+        if pending is not None and attested_client is not None and attested_client != pending[6]:
+            pending = None
+        elif pending is not None:
+            self._pending.pop(call_id, None)
         if caller is None:
             caller = pending[2] if pending else "anon"
         task_class = task_class or (pending[3] if pending else "unclassified")
         tier = tier or (pending[4] if pending else "-")
-        # The caller picks litellm_call_id (x-litellm-call-id), so an outcome may name another call's decision.
-        # Only an outcome that carries no attestation of its own (None) inherits the decision's attestation and
-        # session; an outcome the governor attested (even as nobody: "") keeps its own.
-        if pending and attested_client is None:
+        if pending:
             shash = pending[5]
             attested_client = pending[6]
-        elif pending and attested_client:
-            shash = pending[5]
         else:
             shash = session_hash(session_id, self.salt) if session_id else ""
         attested_client = attested_client or ""
