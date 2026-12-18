@@ -773,14 +773,16 @@ async def test_a_forged_pass_through_caller_does_not_reach_the_outcome_through_t
     cb = callback(clock)
     auth = NS(request_route=PASS_THROUGH, key_alias="real-key", api_key="a" * 64)
     for i, victim in enumerate(("victim-1", "victim-2", "victim-1")):
-        data = {"model": "arm-a", "litellm_call_id": f"pt{i}", "messages": [{"role": "user", "content": "q"}],
+        # LiteLLM sets the call id only on the logging object it stores in the body (pass_through_endpoints.py)
+        data = {"model": "arm-a", "litellm_logging_obj": NS(litellm_call_id=f"pt{i}"),
+                "messages": [{"role": "user", "content": "q"}],
                 "litellm_metadata": {**FORGED_VICTIM, "user_api_key_alias": victim}}
         await cb.async_pre_call_hook(auth, None, data, "pass_through_endpoint")
         await cb.async_log_failure_event(failure_kwargs(f"pt{i}", meta={"user_api_key_request_route": PASS_THROUGH}),
                                          None, datetime.now(), datetime.now())
         clock.now += 10.0
 
-    assert excluded(cb.router) == {}
+    assert (excluded(cb.router), cb.router.stats()["unmatched_outcomes"]) == ({}, 0)
 
 
 @pytest.mark.asyncio
@@ -790,11 +792,27 @@ async def test_two_authenticated_pass_through_keys_are_two_sources() -> None:
     cb = callback(clock)
     for i, alias in enumerate(("key-1", "key-2", "key-1")):
         auth = NS(request_route=PASS_THROUGH, key_alias=alias, api_key=str(i % 2) * 64)
-        data = {"model": "arm-a", "litellm_call_id": f"pt{i}", "messages": [{"role": "user", "content": "q"}],
+        # LiteLLM sets the call id only on the logging object it stores in the body (pass_through_endpoints.py)
+        data = {"model": "arm-a", "litellm_logging_obj": NS(litellm_call_id=f"pt{i}"),
+                "messages": [{"role": "user", "content": "q"}],
                 "litellm_metadata": dict(FORGED_VICTIM)}
         await cb.async_pre_call_hook(auth, None, data, "pass_through_endpoint")
         await cb.async_log_failure_event(failure_kwargs(f"pt{i}", meta={"user_api_key_request_route": PASS_THROUGH}),
                                          None, datetime.now(), datetime.now())
         clock.now += 10.0
 
-    assert excluded(cb.router) == {"arm-a": "unhealthy"}
+    assert (excluded(cb.router), cb.router.stats()["unmatched_outcomes"]) == ({"arm-a": "unhealthy"}, 0)
+
+
+# --- review fixes 4: the decision's call id is LiteLLM's ---------------------------------------------------------
+
+@pytest.mark.parametrize("data, expected", [
+    # pass-through: the id is only on the logging object; a body id is the caller's and loses
+    ({"model": "m", "litellm_logging_obj": NS(litellm_call_id="server-1"), "litellm_call_id": "forged"}, "server-1"),
+    ({"model": "m", "litellm_logging_obj": NS(litellm_call_id="server-1")}, "server-1"),
+    # twin, a main route without a logging object: LiteLLM's own body field
+    ({"model": "m", "litellm_call_id": "body-1"}, "body-1"),
+    ({"model": "m", "litellm_logging_obj": NS(litellm_call_id=None), "litellm_call_id": "body-1"}, "body-1"),
+])
+def test_the_decision_call_id_is_the_logging_objects_when_litellm_set_one(data, expected) -> None:
+    assert cr.request_from_data(data).call_id == expected
