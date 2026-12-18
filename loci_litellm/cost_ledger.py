@@ -7,16 +7,20 @@ Row fields (complete set): ts, call_id, trace_id, group, deployment, model, host
 call_type, stream, prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens,
 empty_response, empty_suspect_stream, cost_usd, latency_s, cache_hit, error_class, internal, grounding,
 agent (first 60 chars of the User-Agent), key_alias, session_id, has_tools, task_class, prefix_hash,
-max_tokens, client_id, config_hash, cache_regime, finish_reason. `agent`, `key_alias` and `client_id`
-identify callers: the file is sensitive.
+max_tokens, client_id, client_label_claimed, config_hash, cache_regime, finish_reason. `agent`, `key_alias`,
+`client_id` and `client_label_claimed` identify callers: the file is sensitive.
 cache_*_tokens are provider-reported and included in prompt_tokens; empty_response means a
 successful call with no answer text and no tool call (a streamed call that reported 0 completion tokens is
 labelled empty_suspect_stream instead (a key written only when true): usage is often missing on streams, so it is unverified, not a
 failure, and stays out of empty_response); latency_s is null when unknown.
 Correlation fields (never any prompt or response text): session_id is the first 12 hex characters of the
 sha256 of the caller's session id (empty when none), never the raw id; has_tools is true when the request
-offered tools or functions; task_class, client_id and prefix_hash are labels a router or hook put in the
-request metadata (`loci_task_class`, `loci_client_id`, `loci_prefix_hash`; empty when absent, truncated to
+offered tools or functions; client_id is the client the governor verified for the call (`anonymous` for a
+caller without a valid secret; empty when the governor did not process the call; never a value the caller
+wrote; since 2026-12-18, before which it was a caller-supplied label and empty on every live row);
+client_label_claimed is a caller-supplied `loci_client_id` / `client_id` label, unverified, written only when
+present; task_class and prefix_hash are labels a router or hook put in the
+request metadata (`loci_task_class`, `loci_prefix_hash`; empty when absent, truncated to
 24, 32 and 12 characters; prefix_hash is computed from the request by loci_litellm.prefix_hash when the
 metadata has none, unless LOCI_LEDGER_PREFIX_HASH=0); max_tokens is the requested output cap (null when unset); config_hash is
 LOCI_CONFIG_HASH, else the first 12 hex characters of the sha256 of the file named by CONFIG_FILE_PATH
@@ -44,6 +48,8 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 
 from litellm.integrations.custom_logger import CustomLogger
+from loci_litellm import proxy_meta
+from loci_litellm.client_keys import attested_client
 from loci_litellm.backend_resolver import BackendResolver, ledger_path  # noqa: F401  (re-exported)
 from loci_litellm.fileutil import append_line, env_int
 from loci_litellm.prefix_hash import prefix_hash, request_of
@@ -285,6 +291,8 @@ class LociCostLedger(CustomLogger):
         meta_params: Any = params.get("metadata")
         meta_params = meta_params if isinstance(meta_params, dict) else {}
         requester: Any = meta_slo.get("requester_metadata")
+        # the attestation: only in the field LiteLLM's own route names (litellm_metadata on /v1/messages, ...)
+        meta_proxy: Any = proxy_meta.trusted(params)
         api_base = str(slo.get("api_base") or params.get("api_base") or kwargs.get("api_base") or "")
         group = slo.get("model_group") or meta_params.get("model_group") or kwargs.get("model") or ""
         latency: Optional[float]
@@ -335,13 +343,16 @@ class LociCostLedger(CustomLogger):
             "prefix_hash": (_meta_str(sources, ("loci_prefix_hash",), _PREFIX_LEN)
                             or _request_prefix_hash(kwargs)),
             "max_tokens": _max_tokens(slo, kwargs),
-            "client_id": _meta_str(sources, ("loci_client_id", "client_id"), _CLIENT_ID_LEN),
+            "client_id": str(attested_client(meta_proxy) or "")[:_CLIENT_ID_LEN],
             "config_hash": _config_hash(),
             "cache_regime": os.environ.get("LOCI_CACHE_REGIME", "").strip()[:_CACHE_REGIME_LEN],
             "finish_reason": _first_finish_reason(response_obj) if ok else "",
         }
         if suspect:
             row["empty_suspect_stream"] = True      # written only when true: keeps the common row small
+        claimed = _meta_str(sources, ("loci_client_id", "client_id"), _CLIENT_ID_LEN)
+        if claimed:
+            row["client_label_claimed"] = claimed   # caller-supplied, unverified; written only when present
         return row
 
     @staticmethod

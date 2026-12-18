@@ -27,6 +27,23 @@ What it does per request (in memory, well under 3 ms without the Thompson shadow
 
 The only "action" is the log row. See `stats()` for every degraded condition (counted, never silent).
 
+Outcomes (success and failure callbacks) feed two learning signals, still shadow only:
+  - Failure quorum: each transient failure is attributed to an identity a client cannot trivially fake
+    (`caller_of`: `client:<name>` for a client the governor verified, else `key:<alias>`, else
+    `ip:<requester_ip_address>`, else `keyhash:<hash12>`, else "anon"; claimed names and the User-Agent are
+    ignored). An outcome without one falls back to the identity recorded at decision time. Refusals raised by
+    this proxy's own hooks (governor, caller policy) and client aborts (cancelled task, ClientDisconnect, 499)
+    are not provider evidence: counted in `local_rejections` / `client_aborts`, they touch neither the
+    channels nor the cells.
+  - Quality: every other finished call is labelled for its cell (arm, task class, tier; taken from the decision,
+    else the call metadata) with `outcome_quality` (failure 0 incl. 401/403/404; 400/413/422 unlabelled;
+    empty answer (reasoning text alone included) or a tool call with non-JSON arguments 0;
+    finish_reason "length" LENGTH_QUALITY; else 1) and fed to CellStore.observe. A finite number in [0, 1]
+    in the request metadata `loci_quality` overrides it only on a successful call from a client the
+    governor verified (`quality_labels`); otherwise it is ignored and counted (`quality_label_untrusted`,
+    `quality_label_on_failure`, `quality_label_invalid`).
+All router state (channels, quorum logs, cells, pending decisions) is in memory and is lost on restart.
+
 Canary (inert by default). The learned rule routes a request only when ALL of these hold: the router is not rolled
 back, LOCI_ROUTER_CANARY_SHARE is 0.1, 0.5 or 0.9 (default 0: never), a valid frozen incumbent snapshot is loaded
 (LOCI_ROUTER_SNAPSHOT), the session falls in the learned slice (control is the first 10% of the session hash, the
@@ -40,6 +57,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 import math
@@ -49,15 +67,17 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 from fractions import Fraction
 from typing import Any, Callable, Mapping, Optional
 
 from litellm.integrations.custom_logger import CustomLogger
+from loci_litellm import proxy_meta
 from loci_litellm.capability_gate import needs_tools
 from loci_litellm.channels import ChannelBoard
+from loci_litellm.client_keys import attested_client
 from loci_litellm.fileutil import append_line, env_int
 
 logger = logging.getLogger("loci_litellm.colony_router")
@@ -261,11 +281,112 @@ def _first_turn(data: Mapping) -> bool:
     )
 
 
+_ANONYMOUS_CLIENT = "anonymous"   # the governor's name for a caller that did not prove itself
+_CALLER_LEN = 64
+
+
+def caller_of(metadata: Mapping, headers: Optional[Mapping] = None) -> str:
+    """The caller's identity for the failure quorum, counting only what a client cannot trivially fake.
+
+    `client:<name>` for a client the governor verified (attested, not "anonymous"); else `key:<alias>` and
+    `keyhash:<first 12 of user_api_key_hash>` (both set by the proxy's auth, not the body); else
+    `ip:<requester_ip_address>` (the proxy's peer address) when it is a routable address; else "anon".
+    Claimed names (`caller`, `x-loci-client`) and the User-Agent are deliberately ignored: one source rotating
+    them is still one source. `headers` is accepted for call-site symmetry and not read.
+
+    `metadata` must be the proxy's own field for the call (`proxy_meta.trusted`), never a field the caller
+    could have injected.
+
+    A loopback, link-local or unspecified peer (also in IPv4-mapped IPv6 form) is no identity: every local
+    process (and a local tunnel such as cloudflared) shares it. A Docker bridge gateway (e.g. 172.17.0.1) or a
+    NAT/reverse-proxy address is likewise one identity shared by everything behind it: those callers count as
+    one. WARNING: with LiteLLM's `general_settings.use_x_forwarded_for: true`, `requester_ip_address` is copied
+    from the X-Forwarded-For header and becomes caller-controlled."""
+    verified = attested_client(metadata)
+    if verified and verified != _ANONYMOUS_CLIENT:
+        return f"client:{verified}"[:_CALLER_LEN]
+    if metadata.get("user_api_key_alias"):
+        return f"key:{metadata['user_api_key_alias']}"[:_CALLER_LEN]
+    if metadata.get("user_api_key_hash"):
+        return f"keyhash:{str(metadata['user_api_key_hash'])[:12]}"
+    address = _routable_address(metadata.get("requester_ip_address"))
+    return f"ip:{address}" if address else "anon"
+
+
+PASS_THROUGH_CALL_TYPE = "pass_through_endpoint"
+_KEY_IDENTITY = ("user_api_key_alias", "user_api_key_hash")
+
+
+def pre_call_caller(user_api_key_dict: Any, data: Mapping, call_type: Any) -> str:
+    """The caller of a request at pre-call, for the decision (and so for an outcome that names no caller).
+
+    The key identity (alias, hash) comes only from `user_api_key_dict`, the object LiteLLM's auth builds, never
+    from the body: the hash is `api_key`, as LiteLLM logs it (`get_logged_api_key`). On a pass-through route
+    (`call_type` "pass_through_endpoint") LiteLLM hands the hooks the caller's raw body, with no
+    `add_litellm_data_to_request`, so no field of it is the proxy's and no address in it counts. On the other
+    routes the route's trusted field (`proxy_meta.trusted`) still gives the proxy's peer address. The governor's
+    attestation is read from its bookkeeping field: `Governor.process` (earlier in the callback list) pops every
+    caller-supplied `loci_governor_id`, and an id it never issued attests nothing."""
+    passthrough = str(call_type or "") == PASS_THROUGH_CALL_TYPE
+    view = {} if passthrough else {k: v for k, v in proxy_meta.trusted(data).items() if k not in _KEY_IDENTITY}
+    alias = getattr(user_api_key_dict, "key_alias", None)
+    key_hash = getattr(user_api_key_dict, "api_key", None)
+    if alias:
+        view["user_api_key_alias"] = alias
+    if key_hash:
+        view["user_api_key_hash"] = key_hash
+    governor_id = proxy_meta.holder(data).get("loci_governor_id")
+    if governor_id:
+        view["loci_governor_id"] = governor_id
+    else:
+        view.pop("loci_governor_id", None)
+    return caller_of(view)
+
+
+def _routable_address(value: Any) -> str:
+    """The address as text when it names one remote peer; "" for loopback, link-local, unspecified or junk."""
+    try:
+        address = ipaddress.ip_address(str(value or "").strip())
+    except ValueError:
+        return ""
+    # Before Python 3.13 an IPv4-mapped address (::ffff:127.0.0.1, from a dual-stack listener) is not
+    # is_loopback; judge (and name) the peer by its IPv4 form on every interpreter.
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        address = mapped
+    if address.is_loopback or address.is_link_local or address.is_unspecified:
+        return ""
+    return str(address)
+
+
+def _proxy_metadata(data: Mapping) -> dict:
+    """`metadata` merged with `litellm_metadata`, the latter winning: on /v1/messages, /responses, batches and
+    files LiteLLM keeps the proxy's (and the governor's) fields in `litellm_metadata`, and `metadata` is the
+    provider's request field."""
+    merged: dict = {}
+    for key in ("metadata", "litellm_metadata"):
+        if isinstance(data.get(key), Mapping):
+            merged.update(data[key])
+    return merged
+
+
+def _call_id(data: Mapping) -> str:
+    """LiteLLM's id for the call, the key that joins the outcome to its decision. The logging object's
+    `litellm_call_id` is set by the proxy; on a pass-through route it is the only place the id exists
+    (`pass_through_request` never writes it into the body, which is the caller's). Else the body's field, which
+    LiteLLM sets on the main routes."""
+    logging_obj = data.get("litellm_logging_obj")
+    server_id = getattr(logging_obj, "litellm_call_id", None) if logging_obj is not None else None
+    if server_id:
+        return str(server_id)
+    return str(data.get("litellm_call_id") or "")
+
+
 def request_from_data(data: Mapping) -> RouteRequest:
     """Describe a LiteLLM request body. Session id, task class and tier come from metadata or the
     `x-loci-session` / `x-loci-task-class` / `x-loci-tier` headers; a delegated read-write run is flagged by
     `metadata.delegated_write` or the header `x-loci-delegation: rw|write`."""
-    metadata = data.get("metadata") if isinstance(data.get("metadata"), Mapping) else {}
+    metadata = _proxy_metadata(data)
     headers = _headers(data)
 
     def pick(key: str, header: str, default: str) -> str:
@@ -282,8 +403,8 @@ def request_from_data(data: Mapping) -> RouteRequest:
         delegated_write=bool(metadata.get("delegated_write")) or delegation in ("rw", "write"),
         cached_prefix=_has_cache_control(data) or bool(metadata.get("cached_prefix")),
         first_turn=_first_turn(data),
-        caller=pick("caller", "x-loci-client", "anon"),
-        call_id=str(data.get("litellm_call_id") or ""),
+        caller=caller_of(proxy_meta.trusted(data), headers),
+        call_id=_call_id(data),
     )
 
 
@@ -297,6 +418,107 @@ def session_bucket(session_id: str, salt: str = DEFAULT_SALT) -> float:
 
 def session_hash(session_id: str, salt: str = DEFAULT_SALT) -> str:
     return hashlib.sha256(f"{salt}\x00{session_id}".encode("utf-8")).hexdigest()[:12]
+
+
+# --- outcome labels -----------------------------------------------------------------------------
+
+LENGTH_QUALITY = 0.2           # an answer cut off at max_tokens: delivered, but not a whole answer
+QUALITY_LABEL_KEY = "loci_quality"   # explicit label in [0, 1] in the request metadata; overrides the heuristic
+_LOCAL_REJECTIONS = frozenset({"governor_rejection", "policy_rejection"})
+
+
+def _field(obj: Any, name: str) -> Any:
+    return obj.get(name) if isinstance(obj, Mapping) else getattr(obj, name, None)
+
+
+def is_local_rejection(exc: Optional[BaseException]) -> bool:
+    """True for a refusal raised by this proxy's own hooks (governor, caller policy). It never reached a
+    provider, so it says nothing about the arm: no alarm, no quorum vote, no quality label."""
+    body = getattr(exc, "body", None) if exc is not None else None
+    error = body.get("error") if isinstance(body, Mapping) else None
+    return isinstance(error, Mapping) and error.get("type") in _LOCAL_REJECTIONS
+
+
+def _status_of(exc: Optional[BaseException], status: Optional[int]) -> Optional[int]:
+    if status is None and exc is not None:
+        status = getattr(exc, "status_code", None)
+    return status if isinstance(status, int) and not isinstance(status, bool) else None
+
+
+_ARM_FAULT_4XX = frozenset({401, 403, 404, 408, 429})   # key revoked, no access, model gone, timeout, rate limit
+_ABORT_NAMES = frozenset({"ClientDisconnect", "ClientDisconnected"})
+
+
+def is_client_abort(exc: Optional[BaseException], status: Optional[int] = None) -> bool:
+    """The client went away (task cancelled, starlette ClientDisconnect, nginx-style 499): not the arm's doing."""
+    if isinstance(exc, asyncio.CancelledError) or _status_of(exc, status) == 499:
+        return True
+    return exc is not None and type(exc).__name__ in _ABORT_NAMES
+
+
+def outcome_quality(ok: bool, response: Any, *, exc: Optional[BaseException] = None,
+                    status: Optional[int] = None) -> Optional[float]:
+    """Deterministic quality in [0, 1] of a finished call, or None when the call says nothing about the arm.
+
+    Failure: 0.0 (including 401/403/404/408/429), except a client abort and a request the caller got wrong
+    (400, 413, 422 and other 4xx), which are None. Success: None when the response has no chat choices
+    (embeddings, unknown shapes); 0.0 when no choice carries text or a tool call (under
+    `message` or a stream's `delta`; reasoning text alone is not an answer), or a tool call's arguments
+    are not valid JSON; LENGTH_QUALITY when the
+    first choice stopped at the length limit; else 1.0."""
+    if not ok:
+        if is_client_abort(exc, status):
+            return None
+        code = _status_of(exc, status)
+        if code is not None and 400 <= code < 500 and code not in _ARM_FAULT_4XX:
+            return None
+        return 0.0
+    choices = _field(response, "choices") if response is not None else None
+    if not isinstance(choices, (list, tuple)) or not choices:
+        return None
+    answered = False
+    for choice in choices:
+        message = _field(choice, "message") or _field(choice, "delta")
+        text = _field(message, "content") if message is not None else None
+        if text is None:
+            text = _field(choice, "text")
+        if isinstance(text, list):
+            text = "".join(str(_field(part, "text") or "") for part in text)
+        calls = (_field(message, "tool_calls") or []) if message is not None else []
+        for call in calls:
+            arguments = _field(_field(call, "function"), "arguments")
+            if isinstance(arguments, str) and arguments.strip():
+                try:
+                    json.loads(arguments)
+                except ValueError:
+                    return 0.0
+        if (isinstance(text, str) and text.strip()) or calls or (message is not None and _field(message, "function_call")):
+            answered = True
+    if not answered:
+        return 0.0
+    if _field(choices[0], "finish_reason") == "length":
+        return LENGTH_QUALITY
+    return 1.0
+
+
+def label_trusted(metadata: Mapping) -> bool:
+    """An explicit label counts only from a client the governor verified (a server-side labeller has an
+    envelope entry like any client); a body field from anyone else is ignored."""
+    verified = attested_client(metadata)
+    return bool(verified) and verified != _ANONYMOUS_CLIENT
+
+
+def explicit_quality(metadata: Mapping) -> tuple:
+    """(label, malformed). The label is a finite int or float in [0, 1] under QUALITY_LABEL_KEY; anything
+    else under that key is malformed (ignored by the caller and counted). An absent key is (None, False)."""
+    if QUALITY_LABEL_KEY not in metadata:
+        return None, False
+    value = metadata[QUALITY_LABEL_KEY]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None, True
+    if not (math.isfinite(value) and 0.0 <= value <= 1.0):
+        return None, True
+    return float(value), False
 
 
 # --- learning state -----------------------------------------------------------------------------
@@ -814,7 +1036,7 @@ class ColonyRouter:
         self.epsilon = min(max(float(epsilon), 0.0), float(caps.eps_max))
         self.arms_fn = arms_fn
         self.board = board or ChannelBoard()
-        self.cells = cells or CellStore(caps.min_arm_n)
+        self.cells = cells if cells is not None else CellStore(caps.min_arm_n)  # an empty store is falsy
         self.lagrange = lagrange or LagrangeController(lambda_max=float(caps.lambda_max))
         self.recorder = recorder or ShadowRecorder()
         self.spend_fn = spend_fn
@@ -846,7 +1068,9 @@ class ColonyRouter:
             "no_session": 0, "spend_unavailable": 0, "control": 0, "explored": 0, "would_change": 0,
             "outcomes": 0, "unmatched_outcomes": 0, "acted": 0, "rollbacks": 0, "marker_write_errors": 0,
             "snapshot_rejected": 0, "invalid_canary_share": 0, "watchdog_ticks": 0, "watchdog_no_data": 0,
-            "watchdog_errors": 0,
+            "watchdog_errors": 0, "local_rejections": 0, "client_aborts": 0, "quality_labels": 0,
+            "quality_label_invalid": 0, "quality_label_untrusted": 0, "quality_label_on_failure": 0,
+            "quality_observed": 0, "quality_unlabelled": 0,
         }
 
     # -- arms and safe set --
@@ -1073,24 +1297,37 @@ class ColonyRouter:
         self._counters["acted"] += decision.acted
         self.recorder.record(decision.to_row())
         if req.call_id:
-            self._pending[req.call_id] = (decision.decision_id, decision.pre)
+            self._pending[req.call_id] = (decision.decision_id, decision.pre, req.caller, req.task_class, req.tier)
             while len(self._pending) > RECORDER_MAX:
                 self._pending.popitem(last=False)
         return decision
 
     # -- outcomes --
     def observe_result(
-        self, arm_id: str, ok: bool, *, call_id: str = "", caller: str = "anon", status: Optional[int] = None,
+        self, arm_id: str, ok: bool, *, call_id: str = "", caller: Optional[str] = None, status: Optional[int] = None,
         exc: Optional[BaseException] = None, latency_s: Optional[float] = None, now: Optional[float] = None,
+        quality: Optional[float] = None, task_class: Optional[str] = None, tier: Optional[str] = None,
     ) -> dict:
-        """Feed a finished call back into the channels and record the post-action features."""
+        """Feed a finished call back into the channels and the cell posteriors, and record the post-action
+        features. `caller`, `task_class` and `tier` default to what the matching decision recorded (else
+        "anon", "unclassified", "-"). `quality` in [0, 1] is a label for the cell (arm, task class, tier);
+        None leaves the cell alone (counted in quality_unlabelled)."""
         now = self.clock() if now is None else now
+        pending = self._pending.pop(call_id, None) if call_id else None
+        if caller is None:
+            caller = pending[2] if pending else "anon"
+        task_class = task_class or (pending[3] if pending else "unclassified")
+        tier = tier or (pending[4] if pending else "-")
         transient = False
         if ok:
             self.board.observe_success(arm_id, now)
         else:
             transient = self.board.observe_failure(arm_id, now, caller, exc=exc, status=status)
-        pending = self._pending.pop(call_id, None) if call_id else None
+        if quality is None:
+            self._counters["quality_unlabelled"] += 1
+        else:
+            self.cells.observe(arm_id, task_class, tier, quality)
+            self._counters["quality_observed"] += 1
         self._counters["outcomes"] += 1
         if pending is None:
             self._counters["unmatched_outcomes"] += 1
@@ -1098,9 +1335,17 @@ class ColonyRouter:
             "kind": "outcome", "ts": now, "decision_id": pending[0] if pending else None, "arm": arm_id,
             "ok": bool(ok), "transient_failure": transient, "status": status, "latency_s": latency_s,
             "pre": pending[1].get(arm_id) if pending else None, "post": self.board.values(arm_id, now),
+            "quality": quality, "task_class": task_class, "tier": tier,
         }
         self.recorder.record(row)
         return row
+
+    def discard(self, call_id: str, reason: str = "local_rejections") -> None:
+        """Drop the pending decision of a call that says nothing about its arm (a local rejection, a client
+        abort) and count it under `reason`."""
+        if call_id:
+            self._pending.pop(call_id, None)
+        self._counters[reason] += 1
 
     def stats(self) -> dict:
         now = self.clock()
@@ -1228,15 +1473,17 @@ class LociColonyRouter(CustomLogger):
         if not shadow_enabled() or not isinstance(data, dict):
             return None
         router = self.router
-        meta = data.get("metadata")
-        pinned = isinstance(meta, dict) and meta.get("loci_explore_allowed") is False
+        proxy_meta.pin(data, getattr(user_api_key_dict, "request_route", None))
+        pinned = proxy_meta.holder(data).get("loci_explore_allowed") is False
         try:
-            decision = router.decide(request_from_data(data))
+            request = replace(request_from_data(data), caller=pre_call_caller(user_api_key_dict, data, call_type))
+            decision = router.decide(request)
             if not pinned and decision.acted and decision.model and decision.model != data.get("model"):
                 data["model"] = decision.model
-                metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+                key = proxy_meta.holder_key(data)      # not the provider's `metadata` on /v1/messages
+                metadata = data.get(key) if isinstance(data.get(key), dict) else {}
                 metadata["loci_router"] = {"decision_id": decision.decision_id, "slice": decision.slice}
-                data["metadata"] = metadata
+                data[key] = metadata
         except Exception as exc:
             router._counters["errors"] += 1
             logger.warning("loci colony_router: shadow decision failed, request unaffected: %r", exc)
@@ -1250,24 +1497,67 @@ class LociColonyRouter(CustomLogger):
         ids = {a.arm_id for a in arms}
         if info.get("id") in ids:
             return info["id"]
-        group = metadata.get("model_group") or kwargs.get("model")
+        group = metadata.get("model_group") or proxy_meta.holder(params).get("model_group") or kwargs.get("model")
         return next((a.arm_id for a in arms if a.group == group), None)
 
-    async def _outcome(self, kwargs: dict, ok: bool, start_time: Any, end_time: Any) -> None:
+    @staticmethod
+    def _call_context(kwargs: dict) -> tuple:
+        """(metadata, lower-cased headers, trusted) of a finished call. `metadata` merges every metadata field
+        (for task class and tier); `trusted` is only the proxy's own holder for the route, the one source of
+        identity and explicit labels."""
+        params = kwargs.get("litellm_params") if isinstance(kwargs.get("litellm_params"), dict) else {}
+        slo = kwargs.get("standard_logging_object") if isinstance(kwargs.get("standard_logging_object"), dict) else {}
+        metadata: dict = {}
+        for source in (slo.get("metadata"), kwargs.get("metadata"), params.get("metadata"),
+                       kwargs.get("litellm_metadata"), params.get("litellm_metadata")):
+            if isinstance(source, dict):
+                metadata.update({k: v for k, v in source.items() if v not in (None, "")})
+        headers: Mapping = {}
+        for holder in (params.get("proxy_server_request"), kwargs.get("proxy_server_request"), metadata):
+            if isinstance(holder, Mapping) and isinstance(holder.get("headers"), Mapping):
+                headers = {str(k).lower(): v for k, v in holder["headers"].items()}
+                break
+        trusted = proxy_meta.trusted(params) if params else proxy_meta.trusted(kwargs)
+        return metadata, headers, trusted
+
+    async def _outcome(self, kwargs: dict, ok: bool, start_time: Any, end_time: Any, response_obj: Any = None) -> None:
         if not shadow_enabled():
             return
         router = self.router
         try:
             arm_id = self._arm_of(kwargs)
-            if arm_id is not None:
-                exc = kwargs.get("original_exception") or kwargs.get("exception")
+            call_id = str(kwargs.get("litellm_call_id") or "")
+            exc = kwargs.get("original_exception") or kwargs.get("exception")
+            exc = exc if isinstance(exc, BaseException) else None
+            if not ok and is_local_rejection(exc):
+                router.discard(call_id)
+            elif not ok and is_client_abort(exc):
+                router.discard(call_id, "client_aborts")
+            elif arm_id is not None:
                 try:
                     latency = float((end_time - start_time).total_seconds())
                 except Exception:
                     latency = None
+                metadata, headers, trusted = self._call_context(kwargs)
+                caller = caller_of(trusted, headers)
+                label, malformed = explicit_quality(trusted)
+                if label is not None or malformed:
+                    if not label_trusted(trusted):
+                        router._counters["quality_label_untrusted"] += 1
+                        label = None
+                    elif not ok:
+                        router._counters["quality_label_on_failure"] += 1
+                        label = None
+                    elif malformed:
+                        router._counters["quality_label_invalid"] += 1
+                if label is not None:
+                    router._counters["quality_labels"] += 1
+                quality = label if label is not None else outcome_quality(ok, response_obj, exc=exc)
                 router.observe_result(
-                    arm_id, ok, call_id=str(kwargs.get("litellm_call_id") or ""),
-                    exc=exc if isinstance(exc, BaseException) else None, latency_s=latency,
+                    arm_id, ok, call_id=call_id, caller=None if caller == "anon" else caller,
+                    exc=exc, latency_s=latency, quality=quality,
+                    task_class=str(metadata.get("task_class") or headers.get("x-loci-task-class") or "") or None,
+                    tier=str(metadata.get("tier") or headers.get("x-loci-tier") or "") or None,
                 )
             if self.watchdog is not None:
                 self.watchdog.maybe_tick()
@@ -1278,7 +1568,7 @@ class LociColonyRouter(CustomLogger):
             logger.warning("loci colony_router: could not record an outcome: %r", exc)
 
     async def async_log_success_event(self, kwargs: dict, response_obj: Any, start_time: Any, end_time: Any) -> None:
-        await self._outcome(kwargs, True, start_time, end_time)
+        await self._outcome(kwargs, True, start_time, end_time, response_obj)
 
     async def async_log_failure_event(self, kwargs: dict, response_obj: Any, start_time: Any, end_time: Any) -> None:
         await self._outcome(kwargs, False, start_time, end_time)

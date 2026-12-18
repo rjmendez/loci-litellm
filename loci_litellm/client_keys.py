@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Mapping, Optional
@@ -58,3 +60,43 @@ def identify(headers: Mapping[str, Any], clients: Mapping[str, ClientEntry], ano
     if entry is None or not secret or not matches:
         return ClientIdentity(ANONYMOUS, False, False, False, anonymous_cap, ("client_unknown",))
     return ClientIdentity(entry.name, True, entry.interactive, entry.rw, entry.cap_day)
+
+
+# --- attestation for downstream callbacks ---------------------------------------------------------
+# The governor writes `loci_client` into the request metadata, but so can any caller (the body is the
+# caller's). A downstream callback (router, ledger) must only believe a `loci_client` the governor resolved:
+# the governor records the name against the random `loci_governor_id` it issues for the call, in this
+# process, and `attested_client` answers from that record. No governor in the chain, or an id the governor
+# never issued, gives None.
+_ATTESTED_MAX = 8192
+_ATTESTED: "OrderedDict[str, str]" = OrderedDict()
+_ATTESTED_LOCK = threading.Lock()
+
+
+def attest(governor_id: str, client: str) -> None:
+    """Record the client the governor resolved for the call it tagged `governor_id` (bounded, oldest dropped)."""
+    if not governor_id:
+        return
+    with _ATTESTED_LOCK:
+        _ATTESTED[governor_id] = client
+        _ATTESTED.move_to_end(governor_id)
+        while len(_ATTESTED) > _ATTESTED_MAX:
+            _ATTESTED.popitem(last=False)
+
+
+def attested_client(metadata: Any) -> Optional[str]:
+    """The client the governor resolved for this call (possibly "anonymous"), or None when it did not."""
+    governor_id = metadata.get("loci_governor_id") if isinstance(metadata, Mapping) else None
+    if not isinstance(governor_id, str) or not governor_id:
+        return None
+    with _ATTESTED_LOCK:
+        client = _ATTESTED.get(governor_id)
+        if client is not None:
+            _ATTESTED.move_to_end(governor_id)       # least recently used goes first; a read keeps it in flight
+        return client
+
+
+def forget(governor_id: str) -> None:
+    """Drop the record of a call the governor refused after attesting it."""
+    with _ATTESTED_LOCK:
+        _ATTESTED.pop(governor_id, None)
