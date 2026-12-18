@@ -377,7 +377,7 @@ def request_from_data(data: Mapping) -> RouteRequest:
         first_turn=_first_turn(data),
         caller=caller_of(proxy_meta.holder(data), headers),
         call_id=str(data.get("litellm_call_id") or ""),
-        attested=attested_name(metadata),
+        attested=attested_name(proxy_meta.holder(data)),
     )
 
 
@@ -1381,19 +1381,26 @@ class ColonyRouter:
         "anon", "unclassified", "-"). `quality` in [0, 1] is a label for the cell (arm, task class, tier);
         None leaves the cell alone (counted in quality_unlabelled). The row carries the session hash of the
         decision, else of `session_id` (an outcome whose decision this process never saw), so the merge
-        labeller can credit the session's arms."""
+        labeller can credit the session's arms. `attested_client` is the client the governor verified for the
+        outcome's own call: None when the outcome carries no attestation (then the decision's attestation and
+        session are inherited), "" when attested as nobody (final: neither is inherited)."""
         now = self.clock() if now is None else now
         pending = self._pending.pop(call_id, None) if call_id else None
         if caller is None:
             caller = pending[2] if pending else "anon"
         task_class = task_class or (pending[3] if pending else "unclassified")
         tier = tier or (pending[4] if pending else "-")
-        if pending:
+        # The caller picks litellm_call_id (x-litellm-call-id), so an outcome may name another call's decision.
+        # Only an outcome that carries no attestation of its own (None) inherits the decision's attestation and
+        # session; an outcome the governor attested (even as nobody: "") keeps its own.
+        if pending and attested_client is None:
+            shash = pending[5]
+            attested_client = pending[6]
+        elif pending and attested_client:
             shash = pending[5]
         else:
             shash = session_hash(session_id, self.salt) if session_id else ""
-        if not attested_client:
-            attested_client = pending[6] if pending else ""
+        attested_client = attested_client or ""
         transient = False
         if ok:
             self.board.observe_success(arm_id, now)
@@ -1655,7 +1662,7 @@ class LociColonyRouter(CustomLogger):
                     task_class=str(metadata.get("task_class") or headers.get("x-loci-task-class") or "") or None,
                     tier=str(metadata.get("tier") or headers.get("x-loci-tier") or "") or None,
                     session_id=str(metadata.get("session_id") or headers.get("x-loci-session") or "") or None,
-                    attested_client=attested_name(metadata) or None,
+                    attested_client=attested_name(trusted) if trusted.get("loci_governor_id") else None,
                 )
             router.ingest_labels()
             if self.watchdog is not None:

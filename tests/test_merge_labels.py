@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import random
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -16,6 +17,12 @@ from loci_litellm import client_keys
 from loci_litellm import colony_router as cr
 from loci_litellm import merge_labeller as ml
 from loci_litellm.colony_router import CellStore, ColonyRouter, LabelFeed, LociColonyRouter, RouteRequest, ShadowRecorder
+
+
+@pytest.fixture(autouse=True)
+def _fresh_attestations(monkeypatch) -> None:
+    """Each test attests into its own record: no governor ids leak between tests."""
+    monkeypatch.setattr(client_keys, "_ATTESTED", OrderedDict())
 
 
 def deployment(name: str, provider: str) -> dict:
@@ -554,7 +561,7 @@ def test_an_outcome_inherits_the_attestation_of_its_decision_and_is_labelled(tmp
     router = make_router(Clock(), learn / cr.ROWS_FILE)
     router.decide(RouteRequest(requested="arm-a", session_id=MERGED_SESSION, task_class="build", call_id="d-att",
                                attested="hermes"))
-    row = router.observe_result("arm-a", True, call_id="d-att", quality=1.0, attested_client="")
+    row = router.observe_result("arm-a", True, call_id="d-att", quality=1.0)
     assert row["attested_client"] == "hermes"
     router.recorder.flush()
     ml.run([REPO], str(learn), fetch=gh())
@@ -608,3 +615,114 @@ def test_prs_merged_before_the_oldest_row_are_counted_as_out_of_range(learn: Pat
 def test_no_pr_is_out_of_range_when_every_merge_is_after_the_oldest_row(learn: Path) -> None:
     summary = ml.run([REPO], str(learn), fetch=gh())
     assert summary["prs_before_oldest_row"] == 0
+
+
+# --- review fixes 2: attestation from the route's holder, no inherited attestation, replacement checks ---
+
+CHAT_URL = "http://127.0.0.1:4000/chat/completions"
+MESSAGES_URL = "http://127.0.0.1:4000/v1/messages"
+
+
+def _reply():
+    return type("R", (), {"choices": [type("C", (), {"message": type("M", (), {"content": "ok", "tool_calls": None})(),
+                                                      "finish_reason": "stop"})()]})()
+
+
+@pytest.mark.parametrize("url, expected", [(CHAT_URL, ""), (MESSAGES_URL, "hermes")])
+def test_the_pre_call_attestation_reads_only_the_routes_proxy_holder(url, expected) -> None:
+    # On a chat route `litellm_metadata` is the caller's field: an attested id copied into it is not the call's.
+    client_keys.attest("gov-h1", "hermes")
+    data = {"model": "arm-a", "proxy_server_request": {"url": url, "headers": {}},
+            "metadata": {"session_id": MERGED_SESSION}, "litellm_metadata": {"loci_governor_id": "gov-h1"}}
+    assert cr.request_from_data(data).attested == expected
+
+
+@pytest.mark.parametrize("url, expected", [(CHAT_URL, ""), (MESSAGES_URL, "hermes")])
+def test_the_outcome_attestation_reads_only_the_routes_proxy_holder(url, expected, monkeypatch) -> None:
+    monkeypatch.setenv("LOCI_ROUTER_SHADOW", "1")
+    client_keys.attest("gov-h2", "hermes")
+    callback = LociColonyRouter(make_router(Clock()))
+    kwargs = {"litellm_call_id": "o-h2", "litellm_params": {
+        "proxy_server_request": {"url": url, "headers": {}},
+        "metadata": {"model_group": "arm-a"},
+        "litellm_metadata": {"model_group": "arm-a", "loci_governor_id": "gov-h2"}}}
+    asyncio.run(callback.async_log_success_event(kwargs, _reply(), None, None))
+    assert [(r["call_id"], r["attested_client"]) for r in callback.router.recorder.rows()] == [("o-h2", expected)]
+
+
+@pytest.mark.parametrize("outcome_meta, expected", [
+    ({"loci_governor_id": "gov-anon-2"}, ("", "")),          # attested anonymous: final, nothing inherited
+    ({}, ("hermes", MERGED_HASH)),                           # no attestation on the outcome: the decision's
+])
+def test_an_outcome_attested_anonymous_does_not_inherit_the_decisions_attestation(outcome_meta, expected,
+                                                                                   monkeypatch) -> None:
+    # The caller picks litellm_call_id (x-litellm-call-id): an anonymous call reusing an attested call's id
+    # must not take that call's attestation or session.
+    monkeypatch.setenv("LOCI_ROUTER_SHADOW", "1")
+    client_keys.attest("gov-anon-2", "anonymous")
+    callback = LociColonyRouter(make_router(Clock()))
+    callback.router.decide(RouteRequest(requested="arm-a", session_id=MERGED_SESSION, task_class="build",
+                                        call_id="shared-id", attested="hermes"))
+    kwargs = {"litellm_call_id": "shared-id", "litellm_params": {"metadata": {"model_group": "arm-a", **outcome_meta}}}
+    asyncio.run(callback.async_log_success_event(kwargs, _reply(), None, None))
+    outcome = callback.router.recorder.rows()[-1]
+    assert (outcome["kind"], outcome["attested_client"], outcome["session_hash"]) == ("outcome", *expected)
+
+
+def test_the_repo_is_case_folded_once_so_reruns_with_another_case_add_no_label(tmp_path: Path) -> None:
+    learn = tmp_path / "learn"
+    router = make_router(Clock(), learn / cr.ROWS_FILE)
+    call(router, MERGED_SESSION, "build", "arm-a")
+    router.recorder.flush()
+    first = ml.run(["RJMendez/Loci"], str(learn), fetch=gh())
+    second = ml.run([REPO], str(learn), fetch=gh())
+    assert (first["labels_new"], second["labels_new"], len(read_labels(learn))) == (1, 0, 1)
+    state = json.loads((learn / ml.STATE_FILE).read_text(encoding="utf-8"))
+    assert sorted(state["repos"]) == [REPO]
+
+
+@pytest.mark.parametrize("merged_at, before", [("2026-12-17T11:00:00Z", 0), ("2026-12-17T10:59:59Z", 1)])
+def test_a_pr_merged_exactly_at_the_oldest_row_is_in_range(learn: Path, merged_at, before) -> None:
+    edge = dict(MERGED_PR, number=8, headRefName="feat/edge", mergedAt=merged_at)
+    summary = ml.run([REPO], str(learn), fetch=FakeGh([MERGED_PR, edge]))
+    assert (summary["rows_oldest_ts"], summary["prs_merged"], summary["prs_before_oldest_row"]) == (T0, 2, before)
+
+
+def _feed_after_first_poll(path: Path, first: list) -> tuple:
+    write_labels(path, first)
+    clock = Clock()
+    feed = LabelFeed(str(path), weight=10.0, interval_s=30.0)
+    router = make_router(clock, labels=feed)
+    assert feed.applied == len(first)
+    clock.now += 30.0
+    return router, feed
+
+
+def test_an_in_place_rewrite_with_a_new_first_line_is_a_replacement(tmp_path: Path) -> None:
+    # Same inode, larger, another first line: only the head check can see it.
+    path = tmp_path / "labels.jsonl"
+    router, feed = _feed_after_first_poll(path, [label("R1")])
+    ino = os.stat(path).st_ino
+    write_labels(path, [label("R2-rewritten", arm="arm-b"), label("R3", arm="arm-c")])
+    assert os.stat(path).st_ino == ino
+    assert (router.ingest_labels(), feed.replaced, feed.invalid) == (2, 1, 0)
+
+
+def test_a_new_inode_with_the_same_first_line_and_more_bytes_is_a_replacement(tmp_path: Path) -> None:
+    # Same first line, grown: only the inode check can see it. The old offset lands inside the new second line.
+    path = tmp_path / "labels.jsonl"
+    router, feed = _feed_after_first_poll(path, [label("R1"), label("R2", arm="arm-b")])
+    replacement = tmp_path / "labels.new"
+    write_labels(replacement, [label("R1"), label("R4-a-much-longer-label-id", arm="arm-c"), label("R5", arm="arm-b")])
+    os.replace(replacement, path)
+    assert (router.ingest_labels(), feed.replaced, feed.invalid, feed.duplicate) == (2, 1, 0, 1)
+
+
+def test_an_in_place_shrink_with_the_same_first_line_is_a_replacement(tmp_path: Path) -> None:
+    # Same inode, same first line, fewer bytes: only the size check can see it.
+    path = tmp_path / "labels.jsonl"
+    router, feed = _feed_after_first_poll(path, [label("R1"), label("R2", arm="arm-b"), label("R3", arm="arm-c")])
+    ino = os.stat(path).st_ino
+    write_labels(path, [label("R1"), label("R6", arm="arm-c")])
+    assert os.stat(path).st_ino == ino
+    assert (router.ingest_labels(), feed.replaced, feed.duplicate) == (1, 1, 1)

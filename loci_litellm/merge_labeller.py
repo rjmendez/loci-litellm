@@ -196,6 +196,7 @@ def run(
 ) -> dict:
     """Label the roles of PRs that ended since the high-water mark. Returns a summary; with dry_run the
     summary holds every label that would have been written, and no file is touched."""
+    repos = [str(r).lower() for r in repos]      # one spelling for the fetch, the label ids and the high-water key
     rows = rows or [os.path.join(learn_dir, ROWS_FILE + ".1"), os.path.join(learn_dir, ROWS_FILE)]
     labels_path = labels_path or os.path.join(learn_dir, LABELS_FILE)
     state_path = state_path or os.path.join(learn_dir, STATE_FILE)
