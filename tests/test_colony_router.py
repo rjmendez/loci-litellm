@@ -821,3 +821,160 @@ def test_caps_default_to_the_decided_envelope(monkeypatch: pytest.MonkeyPatch) -
     assert Caps.from_env().provider_limit_usd() == Decimal("18.00")
     monkeypatch.setenv("LOCI_ROUTER_DAILY_CAP_USD", "not-a-number")
     assert Caps.from_env().daily_hard_cap_usd == Decimal("50")
+
+
+# --- call ids: on the main routes the caller sets them (x-litellm-call-id) ---
+
+@pytest.mark.parametrize("second", [
+    dict(caller="key:bob", attested=""),           # another key
+    dict(caller="key:alice", attested="hermes"),   # the same key, attested as a client
+])
+def test_a_second_caller_reusing_a_pending_call_id_does_not_take_the_first_callers_decision(second) -> None:
+    router = make_router()
+    first = router.decide(req(call_id="dup", caller="key:alice", task_class="build", tier="t1"))
+    router.decide(req(call_id="dup", task_class="chat", tier="t2", **second))
+
+    row = router.observe_result("arm-b", True, call_id="dup")
+
+    assert (row["decision_id"], row["task_class"], row["tier"], router.stats().get("call_id_conflicts")) == (
+        first.decision_id, "build", "t1", 1)
+
+
+@pytest.mark.parametrize("caller, attested", [("key:alice", ""), ("anon", ""), ("key:bob", "hermes")])
+def test_the_same_caller_retrying_a_call_id_replaces_its_own_pending_decision(caller, attested) -> None:
+    router = make_router()
+    router.decide(req(call_id="dup", caller=caller, attested=attested, task_class="build", tier="t1"))
+    retry = router.decide(req(call_id="dup", caller=caller, attested=attested, task_class="chat", tier="t2"))
+
+    row = router.observe_result("arm-b", True, call_id="dup")
+
+    assert (row["decision_id"], row["task_class"], row["tier"], router.stats().get("call_id_conflicts")) == (
+        retry.decision_id, "chat", "t2", 0)
+
+
+def test_a_call_id_is_free_for_another_caller_once_its_outcome_is_recorded() -> None:
+    router = make_router()
+    router.decide(req(call_id="dup", caller="key:alice", task_class="build"))
+    router.observe_result("arm-b", True, call_id="dup")
+    second = router.decide(req(call_id="dup", caller="key:bob", task_class="chat"))
+
+    row = router.observe_result("arm-b", True, call_id="dup")
+
+    assert (row["decision_id"], row["task_class"], router.stats().get("call_id_conflicts")) == (
+        second.decision_id, "chat", 0)
+
+
+# --- review fixes (#10): outcomes and discards join only their own principal's pending decision ---
+
+def _owner_outcome(router: ColonyRouter, caller: str = "client:mallory", attested: str = "mallory") -> dict:
+    """The owner's own outcome for X, through the public path."""
+    return router.observe_result("arm-b", True, call_id="X", caller=caller, attested_client=attested)
+
+
+@pytest.mark.parametrize("caller, attested, owns", [
+    ("key:victim", None, False),        # the victim's unattested outcome: not mallory's decision
+    ("key:victim", "", False),          # the victim attested anonymous
+    (None, "", False),                  # attested anonymous with no caller: the attestation alone differs
+    ("client:victim", "victim", False), # another attested client
+    ("client:mallory", "mallory", True),  # twin: the owner's own outcome joins
+    (None, None, True),                 # twin: an outcome with no identity inherits, as before
+])
+def test_an_outcome_takes_a_pending_decision_only_from_its_own_principal(caller, attested, owns) -> None:
+    router = make_router()
+    squat = router.decide(req(call_id="X", caller="client:mallory", attested="mallory", task_class="build", tier="t1"))
+
+    row = router.observe_result("arm-b", True, call_id="X", caller=caller, attested_client=attested)
+
+    expected = (squat.decision_id, "mallory", "build", "t1", 0) if owns else (None, attested or "", "unclassified", "-", 1)
+    assert (row["decision_id"], row["attested_client"], row["task_class"], row["tier"],
+            router.stats()["unmatched_outcomes"]) == expected
+    # the decision survived a foreign outcome: the owner's own outcome still gets it
+    assert _owner_outcome(router)["decision_id"] == (None if owns else squat.decision_id)
+
+
+@pytest.mark.parametrize("caller, attested, drops", [
+    ("key:victim", None, False),
+    (None, "", False),                     # attested anonymous with no caller
+    ("client:victim", "victim", False),
+    ("client:mallory", "mallory", True),   # twin: the owner's own rejection drops it
+    (None, None, True),                    # twin: a discard with no identity drops it, as before
+])
+def test_a_discard_drops_a_pending_decision_only_for_its_own_principal(caller, attested, drops) -> None:
+    router = make_router()
+    squat = router.decide(req(call_id="X", caller="client:mallory", attested="mallory"))
+
+    router.discard("X", caller=caller, attested_client=attested)
+
+    stats = router.stats()
+    assert (stats["local_rejections"], stats["foreign_discards"]) == (1, 0 if drops else 1)
+    assert _owner_outcome(router)["decision_id"] == (None if drops else squat.decision_id)
+
+
+@pytest.mark.parametrize("first, retry", [
+    (dict(caller="anon", attested=""), dict(caller="client:hermes", attested="hermes")),   # anon -> attested
+    (dict(caller="client:hermes", attested="hermes"), dict(caller="anon", attested="")),   # attested -> anon
+])
+def test_an_attestation_flip_on_retry_is_another_principal_and_keeps_the_first_decision(first, retry) -> None:
+    router = make_router()
+    kept = router.decide(req(call_id="dup", task_class="build", **first))
+    router.decide(req(call_id="dup", task_class="chat", **retry))
+
+    row = router.observe_result("arm-b", True, call_id="dup")
+
+    assert (row["decision_id"], row["task_class"], router.stats()["call_id_conflicts"]) == (kept.decision_id, "build", 1)
+
+
+def _rejection(kind: str) -> BaseException:
+    from loci_litellm.governor import GovernorRejection
+    if kind == "local_rejections":
+        return GovernorRejection(503, "stopped", "stop file present")
+    return type("ClientDisconnect", (Exception,), {})()
+
+
+def _main_route_meta(alias) -> dict:
+    meta = {"user_api_key_request_route": "/chat/completions", "model_group": "arm-b"}
+    if alias:
+        meta["user_api_key_alias"] = alias
+    return meta
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["local_rejections", "client_aborts"])
+@pytest.mark.parametrize("owner, alias, kept", [
+    ("key:mallory", "victim", True),    # another key
+    ("key:victim", None, True),         # an anon main-route caller (no key, loopback peer, no attestation)
+    ("key:mallory", "mallory", False),  # twin: the owner's own rejection
+    ("anon", None, False),              # twin: an anon owner's own anon rejection
+])
+async def test_a_rejection_hook_discards_only_its_own_callers_pending_decision(monkeypatch: pytest.MonkeyPatch,
+                                                                               kind, owner, alias, kept) -> None:
+    monkeypatch.setenv("LOCI_ROUTER_SHADOW", "1")
+    callback = _callback([])
+    squat = callback.router.decide(req(call_id="X", caller=owner))
+    failure = {"litellm_call_id": "X", "exception": _rejection(kind),
+               "litellm_params": {"metadata": _main_route_meta(alias)}}
+
+    await callback.async_log_failure_event(failure, None, datetime.now(), datetime.now())
+
+    stats = callback.router.stats()
+    assert (stats[kind], stats["foreign_discards"]) == (1, 1 if kept else 0)
+    owner_row = callback.router.observe_result("arm-b", True, call_id="X", caller=owner)
+    assert owner_row["decision_id"] == (squat.decision_id if kept else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner, joins", [("key:victim", False), ("anon", True)])   # twin: an anon owner
+async def test_an_anon_main_route_outcome_joins_only_an_anon_decision(monkeypatch: pytest.MonkeyPatch,
+                                                                      owner, joins) -> None:
+    monkeypatch.setenv("LOCI_ROUTER_SHADOW", "1")
+    callback = _callback([])
+    squat = callback.router.decide(req(call_id="X", caller=owner, task_class="build"))
+    success = {"litellm_call_id": "X", "litellm_params": {"metadata": _main_route_meta(None)}}
+
+    await callback.async_log_success_event(success, None, datetime.now(), datetime.now())
+
+    outcome = callback.router.recorder.rows()[-1]
+    assert (outcome["kind"], outcome["decision_id"], outcome["task_class"]) == (
+        "outcome", squat.decision_id if joins else None, "build" if joins else "unclassified")
+    owner_row = callback.router.observe_result("arm-b", True, call_id="X", caller=owner)
+    assert owner_row["decision_id"] == (None if joins else squat.decision_id)

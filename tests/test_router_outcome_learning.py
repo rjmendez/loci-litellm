@@ -159,7 +159,10 @@ async def test_an_outcome_without_caller_details_uses_the_caller_recorded_at_dec
         data = {"model": "arm-a", "litellm_call_id": f"d{i}", "messages": [{"role": "user", "content": "q"}],
                 "metadata": {**CHAT_ROUTE, "session_id": f"s{i}", "requester_ip_address": ip}}
         await cb.async_pre_call_hook(None, None, data, "acompletion")
-        await cb.async_log_failure_event(failure_kwargs(f"d{i}"), None, datetime.now(), datetime.now())
+        # no proxy field on the outcome (as on a pass-through route), so no caller details: the decision's caller
+        no_details = {"litellm_call_id": f"d{i}", "exception": Http503("upstream 503"),
+                      "litellm_params": {"metadata": {"model_group": "arm-a"}}}
+        await cb.async_log_failure_event(no_details, None, datetime.now(), datetime.now())
         clock.now += 10.0
 
     assert excluded(cb.router) == {"arm-a": "unhealthy"}
@@ -458,7 +461,9 @@ async def test_on_litellm_metadata_routes_the_decision_reads_litellm_metadata() 
                 "metadata": {"user_id": "u-1"},
                 "litellm_metadata": {**MESSAGES_ROUTE, "session_id": f"s{i}", "requester_ip_address": ip}}
         await cb.async_pre_call_hook(None, None, data, "anthropic_messages")
-        await cb.async_log_failure_event(failure_kwargs(f"v{i}"), None, datetime.now(), datetime.now())
+        # the outcome carries the proxy's peer address, as LiteLLM's callback does for the same call
+        await cb.async_log_failure_event(failure_kwargs(f"v{i}", meta={"requester_ip_address": ip}), None,
+                                         datetime.now(), datetime.now())
         clock.now += 10.0
 
     assert excluded(cb.router) == {"arm-a": "unhealthy"}
