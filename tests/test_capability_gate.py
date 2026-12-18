@@ -80,3 +80,73 @@ async def test_the_off_switch(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LOCI_GATE_TOOLS_EXCLUDE_TAGS", "local")
     monkeypatch.setenv("LOCI_CAPABILITY_GATE_DISABLED", "1")
     assert "metadata" not in await _run({"tools": [TOOL]})
+
+
+# --- the field LiteLLM's tag filter reads ---------------------------------------------------------
+# On /v1/messages (and /responses, batches, files) LiteLLM keeps the proxy's metadata in `litellm_metadata` and
+# its tag filter reads that field (litellm a7ecea6c: Router._get_metadata_variable_name_from_kwargs, then
+# tag_based_routing.get_deployments_for_tag); `metadata` there is the provider's request field.
+
+MESSAGES_BODY_META = {"user_id": "u-1"}
+
+
+@pytest.mark.asyncio
+async def test_on_a_messages_route_the_exclusion_lands_in_litellm_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LOCI_GATE_TOOLS_EXCLUDE_TAGS", "no-tools")
+    data = await _run({"model": "medium-tier", "tools": [TOOL], "metadata": dict(MESSAGES_BODY_META),
+                       "litellm_metadata": {"user_api_key_request_route": "/v1/messages", "tags": ["team-a"]}})
+    assert data["litellm_metadata"]["tags"] == ["team-a", "!no-tools"]
+    assert data["litellm_metadata"]["loci_capability_gate"] == "tools"
+    assert data["metadata"] == {"user_id": "u-1"}
+
+
+@pytest.mark.asyncio
+async def test_on_a_chat_route_the_exclusion_lands_in_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LOCI_GATE_TOOLS_EXCLUDE_TAGS", "no-tools")
+    data = await _run({"model": "medium-tier", "tools": [TOOL],
+                       "metadata": {"user_api_key_request_route": "/chat/completions"}})
+    assert data["metadata"]["tags"] == ["!no-tools"]
+    assert "litellm_metadata" not in data
+
+
+def _litellm_router(**settings):
+    from litellm import Router
+
+    def dep(dep_id: str, tags: list | None) -> dict:
+        params: dict = {"model": f"openai/{dep_id}", "api_key": "test-not-a-key", "api_base": "http://127.0.0.1:9"}
+        if tags is not None:
+            params["tags"] = tags
+        return {"model_name": "medium-tier", "litellm_params": params, "model_info": {"id": dep_id}}
+
+    deployments = [dep("local-tools", ["local"]), dep("local-no-tools", ["local", "no-tools"]), dep("hosted", None)]
+    return Router(model_list=deployments, enable_tag_filtering=True, **settings), deployments
+
+
+async def _litellm_pool(data: dict) -> list:
+    from litellm.router_strategy.tag_based_routing import get_deployments_for_tag
+
+    router, deployments = _litellm_router()
+    pool = await get_deployments_for_tag(
+        llm_router_instance=router, model="medium-tier", request_kwargs=data, healthy_deployments=deployments,
+        metadata_variable_name=router._get_metadata_variable_name_from_kwargs(data),
+    )
+    return sorted(d["model_info"]["id"] for d in pool)
+
+
+@pytest.mark.asyncio
+async def test_litellm_keeps_a_tool_call_on_messages_off_only_the_non_tool_local_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LOCI_GATE_TOOLS_EXCLUDE_TAGS", "no-tools")
+    data = await _run({"model": "medium-tier", "tools": [TOOL], "metadata": dict(MESSAGES_BODY_META),
+                       "litellm_metadata": {"user_api_key_request_route": "/v1/messages"}})
+    assert await _litellm_pool(data) == ["hosted", "local-tools"]
+
+
+@pytest.mark.asyncio
+async def test_litellm_offers_every_deployment_to_a_plain_call_on_messages(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LOCI_GATE_TOOLS_EXCLUDE_TAGS", "no-tools")
+    data = await _run({"model": "medium-tier", "messages": [{"role": "user", "content": "hi"}],
+                       "metadata": dict(MESSAGES_BODY_META),
+                       "litellm_metadata": {"user_api_key_request_route": "/v1/messages"}})
+    assert await _litellm_pool(data) == ["hosted", "local-no-tools", "local-tools"]
