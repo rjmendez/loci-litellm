@@ -27,6 +27,19 @@ What it does per request (in memory, well under 3 ms without the Thompson shadow
 
 The only "action" is the log row. See `stats()` for every degraded condition (counted, never silent).
 
+Outcomes (success and failure callbacks) feed two learning signals, still shadow only:
+  - Failure quorum: each transient failure is attributed to a caller (`caller_of`: the governor's verified
+    `loci_client`, else the claimed `caller` / `x-loci-client`, else `key:<alias>`, `keyhash:<hash12>`,
+    `ua:<User-Agent>`, else "anon"; an outcome without any falls back to the caller recorded at decision time).
+    Refusals raised by this proxy's own hooks (governor, caller policy) are not provider evidence: they are
+    counted in `local_rejections` and touch neither the channels nor the cells.
+  - Quality: every other finished call is labelled for its cell (arm, task class, tier; taken from the decision,
+    else the call metadata) with `outcome_quality` (failure 0, permanent 4xx unlabelled, empty answer or a tool
+    call with non-JSON arguments 0, finish_reason "length" LENGTH_QUALITY, else 1) and fed to CellStore.observe.
+    A finite number in [0, 1] in the request metadata `loci_quality` overrides it (`quality_labels`); any other
+    value there is ignored and counted (`quality_label_invalid`).
+All router state (channels, quorum logs, cells, pending decisions) is in memory and is lost on restart.
+
 Canary (inert by default). The learned rule routes a request only when ALL of these hold: the router is not rolled
 back, LOCI_ROUTER_CANARY_SHARE is 0.1, 0.5 or 0.9 (default 0: never), a valid frozen incumbent snapshot is loaded
 (LOCI_ROUTER_SNAPSHOT), the session falls in the learned slice (control is the first 10% of the session hash, the
@@ -261,6 +274,31 @@ def _first_turn(data: Mapping) -> bool:
     )
 
 
+_ANONYMOUS_CLIENT = "anonymous"   # the governor's name for a caller that did not prove itself
+_CALLER_LEN = 64
+
+
+def caller_of(metadata: Mapping, headers: Mapping) -> str:
+    """Who sent the call, for the failure quorum (distinct callers). The most specific identity wins:
+    the governor's verified `loci_client` (unless it is "anonymous"), then the claimed `caller` metadata or
+    `x-loci-client` header, then `key:<user_api_key_alias>`, `keyhash:<first 12 of user_api_key_hash>`,
+    `ua:<User-Agent>`, else "anon". `headers` keys must be lower case."""
+    verified = metadata.get("loci_client")
+    if verified and str(verified) != _ANONYMOUS_CLIENT:
+        return str(verified)[:_CALLER_LEN]
+    claimed = metadata.get("caller") or headers.get("x-loci-client")
+    if claimed and str(claimed).strip():
+        return str(claimed).strip()[:_CALLER_LEN]
+    if metadata.get("user_api_key_alias"):
+        return f"key:{metadata['user_api_key_alias']}"[:_CALLER_LEN]
+    if metadata.get("user_api_key_hash"):
+        return f"keyhash:{str(metadata['user_api_key_hash'])[:12]}"
+    agent = headers.get("user-agent")
+    if agent and str(agent).strip():
+        return f"ua:{str(agent).strip()[:60]}"
+    return "anon"
+
+
 def request_from_data(data: Mapping) -> RouteRequest:
     """Describe a LiteLLM request body. Session id, task class and tier come from metadata or the
     `x-loci-session` / `x-loci-task-class` / `x-loci-tier` headers; a delegated read-write run is flagged by
@@ -282,7 +320,7 @@ def request_from_data(data: Mapping) -> RouteRequest:
         delegated_write=bool(metadata.get("delegated_write")) or delegation in ("rw", "write"),
         cached_prefix=_has_cache_control(data) or bool(metadata.get("cached_prefix")),
         first_turn=_first_turn(data),
-        caller=pick("caller", "x-loci-client", "anon"),
+        caller=caller_of(metadata, headers),
         call_id=str(data.get("litellm_call_id") or ""),
     )
 
@@ -297,6 +335,85 @@ def session_bucket(session_id: str, salt: str = DEFAULT_SALT) -> float:
 
 def session_hash(session_id: str, salt: str = DEFAULT_SALT) -> str:
     return hashlib.sha256(f"{salt}\x00{session_id}".encode("utf-8")).hexdigest()[:12]
+
+
+# --- outcome labels -----------------------------------------------------------------------------
+
+LENGTH_QUALITY = 0.2           # an answer cut off at max_tokens: delivered, but not a whole answer
+QUALITY_LABEL_KEY = "loci_quality"   # explicit label in [0, 1] in the request metadata; overrides the heuristic
+_LOCAL_REJECTIONS = frozenset({"governor_rejection", "policy_rejection"})
+
+
+def _field(obj: Any, name: str) -> Any:
+    return obj.get(name) if isinstance(obj, Mapping) else getattr(obj, name, None)
+
+
+def is_local_rejection(exc: Optional[BaseException]) -> bool:
+    """True for a refusal raised by this proxy's own hooks (governor, caller policy). It never reached a
+    provider, so it says nothing about the arm: no alarm, no quorum vote, no quality label."""
+    body = getattr(exc, "body", None) if exc is not None else None
+    error = body.get("error") if isinstance(body, Mapping) else None
+    return isinstance(error, Mapping) and error.get("type") in _LOCAL_REJECTIONS
+
+
+def _status_of(exc: Optional[BaseException], status: Optional[int]) -> Optional[int]:
+    if status is None and exc is not None:
+        status = getattr(exc, "status_code", None)
+    return status if isinstance(status, int) and not isinstance(status, bool) else None
+
+
+def outcome_quality(ok: bool, response: Any, *, exc: Optional[BaseException] = None,
+                    status: Optional[int] = None) -> Optional[float]:
+    """Deterministic quality in [0, 1] of a finished call, or None when the call says nothing about the arm.
+
+    Failure: 0.0, except a permanent client error (4xx other than 408/429), which is None. Success: None
+    when the response has no chat choices (embeddings, unknown shapes); 0.0 when no choice carries text or a
+    tool call, or a tool call's arguments are not valid JSON; LENGTH_QUALITY when the first choice stopped at
+    the length limit; else 1.0."""
+    if not ok:
+        code = _status_of(exc, status)
+        if code is not None and 400 <= code < 500 and code not in (408, 429):
+            return None
+        return 0.0
+    choices = _field(response, "choices") if response is not None else None
+    if not isinstance(choices, (list, tuple)) or not choices:
+        return None
+    answered = False
+    for choice in choices:
+        message = _field(choice, "message") or _field(choice, "delta")
+        text = _field(message, "content") if message is not None else None
+        if text is None:
+            text = _field(choice, "text")
+        if isinstance(text, list):
+            text = "".join(str(_field(part, "text") or "") for part in text)
+        calls = (_field(message, "tool_calls") or []) if message is not None else []
+        for call in calls:
+            arguments = _field(_field(call, "function"), "arguments")
+            if isinstance(arguments, str) and arguments.strip():
+                try:
+                    json.loads(arguments)
+                except ValueError:
+                    return 0.0
+        if (isinstance(text, str) and text.strip()) or calls or (message is not None and _field(message, "function_call")):
+            answered = True
+    if not answered:
+        return 0.0
+    if _field(choices[0], "finish_reason") == "length":
+        return LENGTH_QUALITY
+    return 1.0
+
+
+def explicit_quality(metadata: Mapping) -> tuple:
+    """(label, malformed). The label is a finite int or float in [0, 1] under QUALITY_LABEL_KEY; anything
+    else under that key is malformed (ignored by the caller and counted). An absent key is (None, False)."""
+    if QUALITY_LABEL_KEY not in metadata:
+        return None, False
+    value = metadata[QUALITY_LABEL_KEY]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None, True
+    if not (math.isfinite(value) and 0.0 <= value <= 1.0):
+        return None, True
+    return float(value), False
 
 
 # --- learning state -----------------------------------------------------------------------------
@@ -814,7 +931,7 @@ class ColonyRouter:
         self.epsilon = min(max(float(epsilon), 0.0), float(caps.eps_max))
         self.arms_fn = arms_fn
         self.board = board or ChannelBoard()
-        self.cells = cells or CellStore(caps.min_arm_n)
+        self.cells = cells if cells is not None else CellStore(caps.min_arm_n)  # an empty store is falsy
         self.lagrange = lagrange or LagrangeController(lambda_max=float(caps.lambda_max))
         self.recorder = recorder or ShadowRecorder()
         self.spend_fn = spend_fn
@@ -846,7 +963,8 @@ class ColonyRouter:
             "no_session": 0, "spend_unavailable": 0, "control": 0, "explored": 0, "would_change": 0,
             "outcomes": 0, "unmatched_outcomes": 0, "acted": 0, "rollbacks": 0, "marker_write_errors": 0,
             "snapshot_rejected": 0, "invalid_canary_share": 0, "watchdog_ticks": 0, "watchdog_no_data": 0,
-            "watchdog_errors": 0,
+            "watchdog_errors": 0, "local_rejections": 0, "quality_labels": 0, "quality_label_invalid": 0,
+            "quality_observed": 0, "quality_unlabelled": 0,
         }
 
     # -- arms and safe set --
@@ -1073,24 +1191,37 @@ class ColonyRouter:
         self._counters["acted"] += decision.acted
         self.recorder.record(decision.to_row())
         if req.call_id:
-            self._pending[req.call_id] = (decision.decision_id, decision.pre)
+            self._pending[req.call_id] = (decision.decision_id, decision.pre, req.caller, req.task_class, req.tier)
             while len(self._pending) > RECORDER_MAX:
                 self._pending.popitem(last=False)
         return decision
 
     # -- outcomes --
     def observe_result(
-        self, arm_id: str, ok: bool, *, call_id: str = "", caller: str = "anon", status: Optional[int] = None,
+        self, arm_id: str, ok: bool, *, call_id: str = "", caller: Optional[str] = None, status: Optional[int] = None,
         exc: Optional[BaseException] = None, latency_s: Optional[float] = None, now: Optional[float] = None,
+        quality: Optional[float] = None, task_class: Optional[str] = None, tier: Optional[str] = None,
     ) -> dict:
-        """Feed a finished call back into the channels and record the post-action features."""
+        """Feed a finished call back into the channels and the cell posteriors, and record the post-action
+        features. `caller`, `task_class` and `tier` default to what the matching decision recorded (else
+        "anon", "unclassified", "-"). `quality` in [0, 1] is a label for the cell (arm, task class, tier);
+        None leaves the cell alone (counted in quality_unlabelled)."""
         now = self.clock() if now is None else now
+        pending = self._pending.pop(call_id, None) if call_id else None
+        if caller is None:
+            caller = pending[2] if pending else "anon"
+        task_class = task_class or (pending[3] if pending else "unclassified")
+        tier = tier or (pending[4] if pending else "-")
         transient = False
         if ok:
             self.board.observe_success(arm_id, now)
         else:
             transient = self.board.observe_failure(arm_id, now, caller, exc=exc, status=status)
-        pending = self._pending.pop(call_id, None) if call_id else None
+        if quality is None:
+            self._counters["quality_unlabelled"] += 1
+        else:
+            self.cells.observe(arm_id, task_class, tier, quality)
+            self._counters["quality_observed"] += 1
         self._counters["outcomes"] += 1
         if pending is None:
             self._counters["unmatched_outcomes"] += 1
@@ -1098,9 +1229,16 @@ class ColonyRouter:
             "kind": "outcome", "ts": now, "decision_id": pending[0] if pending else None, "arm": arm_id,
             "ok": bool(ok), "transient_failure": transient, "status": status, "latency_s": latency_s,
             "pre": pending[1].get(arm_id) if pending else None, "post": self.board.values(arm_id, now),
+            "quality": quality, "task_class": task_class, "tier": tier,
         }
         self.recorder.record(row)
         return row
+
+    def discard(self, call_id: str) -> None:
+        """Drop the pending decision of a call that never reached a provider (a local rejection)."""
+        if call_id:
+            self._pending.pop(call_id, None)
+        self._counters["local_rejections"] += 1
 
     def stats(self) -> dict:
         now = self.clock()
@@ -1253,21 +1391,51 @@ class LociColonyRouter(CustomLogger):
         group = metadata.get("model_group") or kwargs.get("model")
         return next((a.arm_id for a in arms if a.group == group), None)
 
-    async def _outcome(self, kwargs: dict, ok: bool, start_time: Any, end_time: Any) -> None:
+    @staticmethod
+    def _call_context(kwargs: dict) -> tuple:
+        """(metadata, lower-cased headers) of a finished call, from litellm_params and the logging object."""
+        params = kwargs.get("litellm_params") if isinstance(kwargs.get("litellm_params"), dict) else {}
+        slo = kwargs.get("standard_logging_object") if isinstance(kwargs.get("standard_logging_object"), dict) else {}
+        metadata: dict = {}
+        for source in (slo.get("metadata"), kwargs.get("metadata"), params.get("metadata")):
+            if isinstance(source, dict):
+                metadata.update({k: v for k, v in source.items() if v not in (None, "")})
+        headers: Mapping = {}
+        for holder in (params.get("proxy_server_request"), kwargs.get("proxy_server_request"), metadata):
+            if isinstance(holder, Mapping) and isinstance(holder.get("headers"), Mapping):
+                headers = {str(k).lower(): v for k, v in holder["headers"].items()}
+                break
+        return metadata, headers
+
+    async def _outcome(self, kwargs: dict, ok: bool, start_time: Any, end_time: Any, response_obj: Any = None) -> None:
         if not shadow_enabled():
             return
         router = self.router
         try:
             arm_id = self._arm_of(kwargs)
-            if arm_id is not None:
-                exc = kwargs.get("original_exception") or kwargs.get("exception")
+            call_id = str(kwargs.get("litellm_call_id") or "")
+            exc = kwargs.get("original_exception") or kwargs.get("exception")
+            exc = exc if isinstance(exc, BaseException) else None
+            if not ok and is_local_rejection(exc):
+                router.discard(call_id)
+            elif arm_id is not None:
                 try:
                     latency = float((end_time - start_time).total_seconds())
                 except Exception:
                     latency = None
+                metadata, headers = self._call_context(kwargs)
+                caller = caller_of(metadata, headers)
+                label, malformed = explicit_quality(metadata)
+                if malformed:
+                    router._counters["quality_label_invalid"] += 1
+                if label is not None:
+                    router._counters["quality_labels"] += 1
+                quality = label if label is not None else outcome_quality(ok, response_obj, exc=exc)
                 router.observe_result(
-                    arm_id, ok, call_id=str(kwargs.get("litellm_call_id") or ""),
-                    exc=exc if isinstance(exc, BaseException) else None, latency_s=latency,
+                    arm_id, ok, call_id=call_id, caller=None if caller == "anon" else caller,
+                    exc=exc, latency_s=latency, quality=quality,
+                    task_class=str(metadata.get("task_class") or headers.get("x-loci-task-class") or "") or None,
+                    tier=str(metadata.get("tier") or headers.get("x-loci-tier") or "") or None,
                 )
             if self.watchdog is not None:
                 self.watchdog.maybe_tick()
@@ -1278,7 +1446,7 @@ class LociColonyRouter(CustomLogger):
             logger.warning("loci colony_router: could not record an outcome: %r", exc)
 
     async def async_log_success_event(self, kwargs: dict, response_obj: Any, start_time: Any, end_time: Any) -> None:
-        await self._outcome(kwargs, True, start_time, end_time)
+        await self._outcome(kwargs, True, start_time, end_time, response_obj)
 
     async def async_log_failure_event(self, kwargs: dict, response_obj: Any, start_time: Any, end_time: Any) -> None:
         await self._outcome(kwargs, False, start_time, end_time)

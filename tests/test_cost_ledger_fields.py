@@ -273,3 +273,17 @@ async def test_a_successful_write_lands_one_line(tmp_path: Path) -> None:
     await LociCostLedger().async_log_success_event(_kwargs(), _resp(), T0, T0 + timedelta(seconds=1))
     lines = (tmp_path / "ledger.jsonl").read_text(encoding="utf-8").splitlines()
     assert len(lines) == 1 and json.loads(lines[0])["session_id"] == SESSION_HASH
+
+
+# ---------------------------------------------------------------- client_id from the governor
+
+def test_the_client_id_falls_back_to_the_governors_verified_client() -> None:
+    # The governor writes `loci_client` into the request metadata; the ledger used to read only
+    # `loci_client_id`, so every live row had client_id "".
+    row = _row(_kwargs(meta={"loci_client_id": "", "loci_client": "hermes"}))
+    assert row["client_id"] == "hermes"
+
+
+def test_an_explicit_client_id_label_wins_over_the_governors_client() -> None:
+    row = _row(_kwargs(meta={"loci_client_id": "client-a", "loci_client": "hermes"}))
+    assert row["client_id"] == "client-a"
