@@ -50,7 +50,7 @@ from zoneinfo import ZoneInfo
 from litellm.integrations.custom_logger import CustomLogger
 from loci_litellm.audit_chain import AuditChain, AuditUnavailable
 from loci_litellm.capability_gate import needs_tools
-from loci_litellm.client_keys import LEASE_HEADER, identify
+from loci_litellm.client_keys import LEASE_HEADER, attest, identify
 from loci_litellm.envelope import Caps, EnvelopeState, EnvelopeWatcher
 
 logger = logging.getLogger("loci_litellm.governor")
@@ -1135,6 +1135,7 @@ class Governor:
         rw = bool(req and req.rw)
         client = req.client if req else ANONYMOUS
         metadata["loci_client"] = client
+        attest(call_id, client)      # downstream callbacks trust loci_client only through this record
         if "client_unknown" in decision.notes:
             self._count("client_unknown")
             self._emit({"event": "client_unknown", "client": client, "mode": mode})

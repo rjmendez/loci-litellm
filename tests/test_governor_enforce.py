@@ -555,3 +555,27 @@ def test_virtual_keys_need_a_database_in_the_installed_proxy_so_caps_live_in_the
     assert 'message="No connected db."' in after
     assert "ProxyErrorTypes.no_db_connection" in after
     assert "code=400" in after
+
+
+# --------------------------------------------------------------------------- attestation for downstream callbacks
+@pytest.mark.parametrize("secret, expected", [(SECRET_A, "svc_a"), (SECRET_B, "anonymous"), ("", "anonymous")])
+def test_the_governor_attests_the_client_it_resolved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                     secret: str, expected: str) -> None:
+    from loci_litellm import client_keys
+    monkeypatch.setattr(client_keys, "_ATTESTED", client_keys._ATTESTED.__class__())
+    c = caps()
+    g = make_governor(tmp_path, spend(tmp_path, FakeClock()), c, cat=cat(), env=trusted(c, clients=CLIENTS))
+    data = as_client(body(PREMIUM, tokens=1000), "svc_a", secret)
+
+    assert g.process(data) is None
+    assert client_keys.attested_client(data["metadata"]) == expected
+
+
+def test_a_loci_client_written_by_the_caller_is_not_attested(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loci_litellm import client_keys
+    monkeypatch.setattr(client_keys, "_ATTESTED", client_keys._ATTESTED.__class__())
+    client_keys.attest("real-id", "svc_a")
+
+    assert client_keys.attested_client({"loci_client": "svc_a"}) is None
+    assert client_keys.attested_client({"loci_client": "svc_a", "loci_governor_id": "guessed"}) is None
+    assert client_keys.attested_client({"loci_client": "x", "loci_governor_id": "real-id"}) == "svc_a"

@@ -10,7 +10,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from loci_litellm import cost_ledger, cost_report
+from loci_litellm import client_keys, cost_ledger, cost_report
 from loci_litellm.cost_ledger import LociCostLedger
 
 T0 = datetime(2025, 1, 1, 12, 0, 0)
@@ -277,13 +277,27 @@ async def test_a_successful_write_lands_one_line(tmp_path: Path) -> None:
 
 # ---------------------------------------------------------------- client_id from the governor
 
-def test_the_client_id_falls_back_to_the_governors_verified_client() -> None:
+def test_the_client_id_falls_back_to_the_client_the_governor_attested(monkeypatch: pytest.MonkeyPatch) -> None:
     # The governor writes `loci_client` into the request metadata; the ledger used to read only
     # `loci_client_id`, so every live row had client_id "".
-    row = _row(_kwargs(meta={"loci_client_id": "", "loci_client": "hermes"}))
+    monkeypatch.setattr(client_keys, "_ATTESTED", client_keys._ATTESTED.__class__())
+    client_keys.attest("gov-1", "hermes")
+    row = _row(_kwargs(meta={"loci_client_id": "", "loci_client": "hermes", "loci_governor_id": "gov-1"}))
     assert row["client_id"] == "hermes"
 
 
-def test_an_explicit_client_id_label_wins_over_the_governors_client() -> None:
-    row = _row(_kwargs(meta={"loci_client_id": "client-a", "loci_client": "hermes"}))
+@pytest.mark.parametrize("meta", [
+    {"loci_client_id": "", "loci_client": "hermes"},                                  # no governor in the chain
+    {"loci_client_id": "", "loci_client": "hermes", "loci_governor_id": "forged"},    # an id the governor never issued
+])
+def test_a_loci_client_the_governor_did_not_set_is_not_trusted(monkeypatch: pytest.MonkeyPatch, meta: dict) -> None:
+    monkeypatch.setattr(client_keys, "_ATTESTED", client_keys._ATTESTED.__class__())
+    client_keys.attest("gov-1", "hermes")
+    assert _row(_kwargs(meta=meta))["client_id"] == ""
+
+
+def test_an_explicit_client_id_label_wins_over_the_governors_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(client_keys, "_ATTESTED", client_keys._ATTESTED.__class__())
+    client_keys.attest("gov-1", "hermes")
+    row = _row(_kwargs(meta={"loci_client_id": "client-a", "loci_client": "hermes", "loci_governor_id": "gov-1"}))
     assert row["client_id"] == "client-a"
