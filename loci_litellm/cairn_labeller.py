@@ -1,0 +1,207 @@
+"""Offline Cairn labeller: graded Cairn facts become router quality labels.
+
+Cairn (an external multi-agent runner, run unmodified; none of its code is here) keeps its graph in SQLite.
+A worker task that concludes an intent produces one fact; every call of that task is one Claude Code session.
+Cairn does not grade facts. An operator (a deterministic answer key, or a human check against the code) writes a
+grades file, and this labeller turns it into labels the colony router replays (colony_router.LabelFeed).
+
+Inputs, all read-only:
+  * a copy of Cairn's SQLite (tables `intents` with to_fact_id, `facts`);
+  * `sessions.txt`: one `<claude-code-session-uuid> <intent-id>` line per task, collected from the worker
+    container (LiteLLM copies that session into the router row, so rows are keyed by task, not by project);
+  * the router's shadow rows (decision and outcome rows);
+  * a grades file: {"project": "proj_004", "facts": {"f001": 1.0, "f002": 0.0}}, quality in [0, 1] per fact.
+
+For every graded fact, every (task class, tier, arm) that made at least one successful call in a session of the
+intent that produced it gets ONE label with the fact's grade: credit by role, not per call. Reason tasks produce
+no fact and get no label. Rows of a client the governor did not verify (`attested_client`) are skipped, because
+session ids are caller claims; `--include-unattested` is the operator's explicit opt-in and marks each label
+`attested: false`. Labels go to `<LOCI_ROUTER_LEARN_DIR>/labels.jsonl` with a deterministic `label_id`, so a
+rerun appends nothing it already wrote. `--dry-run` writes nothing.
+
+    python -m loci_litellm.cairn_labeller --db cairn.sqlite --sessions sessions.txt --grades grades.json [--dry-run]
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import sqlite3
+import sys
+import time
+from typing import Iterable, Optional
+
+from loci_litellm.colony_router import DEFAULT_SALT, LABELS_FILE, ROWS_FILE, session_hash
+from loci_litellm.fileutil import append_line
+
+__all__ = ["label_id", "load_grades", "load_sessions", "intent_facts", "run", "main"]
+
+
+def label_id(project: str, fact: str, task_class: str, tier: str, arm: str) -> str:
+    key = "\x00".join(["cairn-label-v1", project, fact, task_class, tier, arm])
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+
+
+def load_grades(path: str) -> tuple:
+    """(project, {fact_id: quality}). A grade outside [0, 1], or not a number, is an error: a label must not
+    be guessed."""
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+    project = data.get("project") if isinstance(data, dict) else None
+    facts = data.get("facts") if isinstance(data, dict) else None
+    if not isinstance(project, str) or not project or not isinstance(facts, dict):
+        raise ValueError("grades file needs a 'project' string and a 'facts' object")
+    grades = {}
+    for fact, quality in facts.items():
+        if isinstance(quality, bool) or not isinstance(quality, (int, float)) or not math.isfinite(quality) \
+                or not 0.0 <= quality <= 1.0:
+            raise ValueError(f"grade for {fact!r} must be a number in [0, 1], got {quality!r}")
+        grades[str(fact)] = float(quality)
+    return project, grades
+
+
+def load_sessions(path: str, salt: str = DEFAULT_SALT) -> dict:
+    """{router session hash: intent id} from sessions.txt; a `reason` task has no intent and is skipped."""
+    out = {}
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] != "reason":
+                out[session_hash(parts[0], salt)] = parts[1]
+    return out
+
+
+def intent_facts(db_path: str, project: str) -> dict:
+    """{intent id: fact id it concluded}; open intents (no to_fact_id) are left out."""
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        rows = conn.execute("select id, to_fact_id from intents where project_id=?", (project,)).fetchall()
+    finally:
+        conn.close()
+    return {iid: fid for iid, fid in rows if fid}
+
+
+def _rows(paths: Iterable[str], stats: dict) -> Iterable[dict]:
+    for path in paths:
+        try:
+            handle = open(path, encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        with handle:
+            for line in handle:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    stats["rows_invalid"] += 1
+                    continue
+                if isinstance(row, dict):
+                    yield row
+
+
+def _existing_ids(path: str) -> set:
+    ids: set = set()
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(item, dict) and item.get("label_id"):
+                    ids.add(item["label_id"])
+    except FileNotFoundError:
+        pass
+    return ids
+
+
+def run(
+    db_path: str, sessions_path: str, grades_path: str, learn_dir: str, *, dry_run: bool = False,
+    include_unattested: bool = False, rows: Optional[list] = None, labels_path: Optional[str] = None,
+    salt: str = DEFAULT_SALT,
+) -> dict:
+    project, grades = load_grades(grades_path)
+    session_intent = load_sessions(sessions_path, salt)
+    produced = intent_facts(db_path, project)
+    rows = rows or [os.path.join(learn_dir, ROWS_FILE + ".1"), os.path.join(learn_dir, ROWS_FILE)]
+    labels_path = labels_path or os.path.join(learn_dir, LABELS_FILE)
+    stats = {"rows_read": 0, "rows_invalid": 0}
+    decisions: dict = {}
+    outcomes: list = []
+    for row in _rows(rows, stats):
+        stats["rows_read"] += 1
+        if row.get("kind") == "decision" and row.get("decision_id"):
+            decisions[row["decision_id"]] = row
+        elif row.get("kind") == "outcome":
+            outcomes.append(row)
+    summary: dict = {"dry_run": dry_run, "project": project, "graded_facts": len(grades),
+                     "calls_joined": 0, "calls_unattested_skipped": 0, "calls_failed": 0,
+                     "graded_facts_without_calls": [], "labels_new": 0, "labels_existing": 0, "labels": [], **stats}
+    usage: dict = {}   # (fact, task_class, tier, arm) -> [calls, attested]
+    for row in outcomes:
+        decision = decisions.get(row.get("decision_id")) or {}
+        shash = row.get("session_hash") or decision.get("session_hash") or ""
+        intent = session_intent.get(shash)
+        fact = produced.get(intent) if intent else None
+        if fact is None or fact not in grades:
+            continue
+        attested = bool(row.get("attested_client"))
+        if not attested and not include_unattested:
+            summary["calls_unattested_skipped"] += 1
+            continue
+        if not row.get("ok"):
+            summary["calls_failed"] += 1
+            continue
+        arm = row.get("arm")
+        if not isinstance(arm, str) or not arm:
+            continue
+        task_class = str(row.get("task_class") or decision.get("task_class") or "unclassified")
+        tier = str(row.get("tier") or decision.get("tier") or "-")
+        entry = usage.setdefault((fact, task_class, tier, arm), [0, True])
+        entry[0] += 1
+        entry[1] = entry[1] and attested
+        summary["calls_joined"] += 1
+    existing = _existing_ids(labels_path)
+    for (fact, task_class, tier, arm), (calls, attested) in sorted(usage.items()):
+        lid = label_id(project, fact, task_class, tier, arm)
+        if lid in existing:
+            summary["labels_existing"] += 1
+            continue
+        existing.add(lid)
+        summary["labels"].append({
+            "label_id": lid, "kind": "cairn_label", "project": project, "fact": fact,
+            "task_class": task_class, "tier": tier, "arm": arm, "quality": grades[fact],
+            "calls": calls, "attested": attested,
+        })
+    labelled = {item["fact"] for item in summary["labels"]} | {fact for (fact, *_rest) in usage}
+    summary["graded_facts_without_calls"] = sorted(f for f in grades if f not in labelled)
+    summary["labels_new"] = len(summary["labels"])
+    if not dry_run:
+        now = time.time()
+        for item in summary["labels"]:
+            append_line(labels_path, json.dumps({**item, "ts": now}, separators=(",", ":"), sort_keys=True))
+    return summary
+
+
+def main(argv: Optional[list] = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m loci_litellm.cairn_labeller", description=__doc__.split("\n\n")[0])
+    parser.add_argument("--db", required=True, help="copy of Cairn's SQLite")
+    parser.add_argument("--sessions", required=True, help="sessions.txt: '<claude session uuid> <intent id>' lines")
+    parser.add_argument("--grades", required=True, help='grades json: {"project": ..., "facts": {fact: quality}}')
+    parser.add_argument("--learn-dir", default=os.environ.get("LOCI_ROUTER_LEARN_DIR", ""))
+    parser.add_argument("--rows", action="append", default=None, help="shadow rows file (repeatable)")
+    parser.add_argument("--labels", default=None, help="labels file (default <learn-dir>/labels.jsonl)")
+    parser.add_argument("--include-unattested", action="store_true", help="also label rows of unverified clients")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    if not args.learn_dir and not (args.rows and args.labels):
+        parser.error("--learn-dir (or LOCI_ROUTER_LEARN_DIR), or both --rows and --labels, is required")
+    summary = run(args.db, args.sessions, args.grades, args.learn_dir, dry_run=args.dry_run,
+                  include_unattested=args.include_unattested, rows=args.rows, labels_path=args.labels)
+    print(json.dumps({k: v for k, v in summary.items() if k != "labels"} | {"labels": summary["labels"]}, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
