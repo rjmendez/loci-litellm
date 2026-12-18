@@ -144,6 +144,7 @@ Read once at import (restart to change) unless marked "per call". Defaults are t
 | `LOCI_CAPABILITY_GATE_DISABLED` | unset | `1` (or `true`/`yes`/`on`) stops the gate from tagging requests. Per call. |
 | `LOCI_GATE_TOOLS_EXCLUDE_TAGS` | empty | Comma-separated deployment tags to exclude (`!<tag>`) for requests with tool definitions or tool turns. Empty: tools are not gated. Per call. |
 | `LOCI_GATE_IMAGES_EXCLUDE_TAGS` | empty | Same for requests with image content parts. Per call. |
+| `LOCI_GATE_REASONING_EXCLUDE_TAGS` | empty | Same for requests that ask for reasoning: `reasoning_effort` other than `none`, `thinking` not disabled, or Ollama `think`. Per call. |
 | `LOCI_ROUTER_SHADOW` | unset | `1` (or `true`/`yes`/`on`) turns on the shadow router callback. Unset: the callback does nothing. See "Colony router (shadow)". Per call. |
 | `LOCI_ROUTER_LEARN_DIR` | unset | Directory for `shadow_rows.jsonl` (decision and outcome rows, no prompt text). Unset: rows stay in a bounded in-memory queue. Per call. |
 | `LOCI_ROUTER_ROWS_MAX_BYTES` | `20000000` | At this size the rows file is renamed to `<file>.1`. `0` disables rotation. Per call. |
@@ -206,15 +207,22 @@ python -m pytest -q
 
 ## Capability gate
 
-Some deployments cannot serve some requests: a small local model may loop on tool results, or a text-only model
-cannot take images. The gate expresses that as router tags instead of hardcoding which deployments those are.
+Some deployments cannot serve some requests: a model without tool calling, a text-only model given an image, or a
+model without a thinking mode asked to reason. The gate expresses that as router tags instead of hardcoding which
+deployments those are.
 
-1. Give the deployments that lack a capability a tag in `config.yaml` (`litellm_params.tags: ["local"]`).
+Tag a deployment by the capability it measurably lacks (`no-tools`, `no-thinking`, `text-only`), not by where it runs.
+A blanket tag such as `local` keeps every request of that kind off every local deployment, including ones that can
+serve it, and LiteLLM's shuffle may still pick a filtered deployment first and fail over: the request works, but the
+failure is hidden. For Ollama, `GET /api/show` lists each model's capabilities (`tools`, `thinking`, `vision`).
+
+1. Give the deployments that lack a capability a tag in `config.yaml` (`litellm_params.tags: ["no-thinking"]`).
 2. Turn on `router_settings.enable_tag_filtering: true`.
-3. Set `LOCI_GATE_TOOLS_EXCLUDE_TAGS` and/or `LOCI_GATE_IMAGES_EXCLUDE_TAGS` to those tags.
+3. Set `LOCI_GATE_TOOLS_EXCLUDE_TAGS`, `LOCI_GATE_IMAGES_EXCLUDE_TAGS` and/or `LOCI_GATE_REASONING_EXCLUDE_TAGS` to
+   those tags.
 
 A request with `tools`/`functions`, a `tool`/`function` role message or `tool_calls` then gets `!<tag>` for every tag in
-the tools list; a request with an `image_url`, `input_image` or `image` content part gets the images list. The gate adds
+the tools list; a request with an `image_url`, `input_image` or `image` content part gets the images list; a request asking for reasoning gets the reasoning list. The gate adds
 to `metadata.tags` and sets `metadata.loci_capability_gate` to the capabilities that matched. It never changes the model
 or the request body, and an internal error is logged at WARNING and ignored. It writes only to `metadata`; whether
 routes that carry `litellm_metadata` instead (for example Anthropic `/v1/messages`) honour the tags has not been

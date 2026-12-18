@@ -2,7 +2,11 @@
 
 A request that carries tool definitions or tool turns gets a `!<tag>` request tag for each tag in
 LOCI_GATE_TOOLS_EXCLUDE_TAGS; a request with image content parts gets one for each tag in
-LOCI_GATE_IMAGES_EXCLUDE_TAGS (comma-separated). With router tag filtering on and the unsuitable
+LOCI_GATE_IMAGES_EXCLUDE_TAGS; a request that asks for reasoning (`reasoning_effort` or the Responses API's
+`reasoning.effort` set to minimal/low/medium/high/xhigh/max, `thinking` that is not disabled or a zero budget,
+or Ollama's `think`) gets one for each tag in LOCI_GATE_REASONING_EXCLUDE_TAGS
+(all comma-separated). Tag a deployment by what it measurably lacks (`no-tools`, `no-thinking`, `text-only`),
+so a request reaches every deployment that can serve it, instead of dropping the parameter or failing over. With router tag filtering on and the unsuitable
 deployments tagged, the router then skips those deployments.
 
 No tags are configured by default, so the gate does nothing until you decide which deployments lack which
@@ -71,9 +75,37 @@ def needs_images(data: dict) -> bool:
     return False
 
 
+_REASONING_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
+
+
+def _effort_requested(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().lower() in _REASONING_EFFORTS
+
+
+def needs_reasoning(data: dict) -> bool:
+    """True when the request asks for reasoning: a `reasoning_effort` (string, or {"effort": ...}) or the OpenAI
+    Responses API's `reasoning: {"effort": ...}` set to one of minimal/low/medium/high/xhigh/max, `thinking` that
+    is neither disabled nor a zero token budget, or Ollama's `think`. Any other effort ("none", "disable") is not."""
+    effort = data.get("reasoning_effort")
+    if _effort_requested(effort) or (isinstance(effort, dict) and _effort_requested(effort.get("effort"))):
+        return True
+    reasoning = data.get("reasoning")
+    if isinstance(reasoning, dict) and _effort_requested(reasoning.get("effort")):
+        return True
+    thinking = data.get("thinking")
+    if isinstance(thinking, dict) and str(thinking.get("type", "")).lower() not in ("", "disabled"):
+        budget = thinking.get("budget_tokens")
+        return not (isinstance(budget, int) and not isinstance(budget, bool) and budget == 0)
+    if thinking is True:
+        return True
+    think = data.get("think")
+    return think is True or (isinstance(think, str) and think.strip().lower() in ("low", "medium", "high"))
+
+
 _RULES = (
     ("tools", "LOCI_GATE_TOOLS_EXCLUDE_TAGS", needs_tools),
     ("images", "LOCI_GATE_IMAGES_EXCLUDE_TAGS", needs_images),
+    ("reasoning", "LOCI_GATE_REASONING_EXCLUDE_TAGS", needs_reasoning),
 )
 
 
