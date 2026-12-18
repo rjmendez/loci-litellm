@@ -1319,6 +1319,7 @@ class LociGovernor(CustomLogger):
         return self._governor
 
     async def async_pre_call_hook(self, user_api_key_dict: Any, cache: Any, data: dict, call_type: Any) -> Any:
+        proxy_meta.pin(data, getattr(user_api_key_dict, "request_route", None))
         rejection = await self.governor.admit(data, call_type)
         if rejection is not None:
             raise rejection

@@ -291,8 +291,8 @@ class LociCostLedger(CustomLogger):
         meta_params: Any = params.get("metadata")
         meta_params = meta_params if isinstance(meta_params, dict) else {}
         requester: Any = meta_slo.get("requester_metadata")
-        # the governor's fields: in the holder the route names (litellm_metadata on /v1/messages, /responses, ...)
-        meta_proxy: Any = proxy_meta.holder(params)
+        # the attestation: only in the field LiteLLM's own route names (litellm_metadata on /v1/messages, ...)
+        meta_proxy: Any = proxy_meta.trusted(params)
         api_base = str(slo.get("api_base") or params.get("api_base") or kwargs.get("api_base") or "")
         group = slo.get("model_group") or meta_params.get("model_group") or kwargs.get("model") or ""
         latency: Optional[float]

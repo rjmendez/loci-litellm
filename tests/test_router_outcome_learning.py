@@ -47,9 +47,15 @@ class Http503(Exception):
     status_code = 503
 
 
+# LiteLLM writes its own route (the ASGI scope path) into the field it uses for the proxy's metadata; only that
+# field is trusted (proxy_meta.trusted).
+CHAT_ROUTE = {"user_api_key_request_route": "/chat/completions"}
+MESSAGES_ROUTE = {"user_api_key_request_route": "/v1/messages"}
+
+
 def failure_kwargs(call_id: str, group: str = "arm-a", meta: dict | None = None, headers: dict | None = None,
                    exc: BaseException | None = None) -> dict:
-    params: dict = {"metadata": {"model_group": group, **(meta or {})}}
+    params: dict = {"metadata": {**CHAT_ROUTE, "model_group": group, **(meta or {})}}
     if headers is not None:
         params["proxy_server_request"] = {"headers": headers}
     return {"litellm_call_id": call_id, "exception": exc if exc is not None else Http503("upstream 503"),
@@ -151,7 +157,7 @@ async def test_an_outcome_without_caller_details_uses_the_caller_recorded_at_dec
     cb = callback(clock)
     for i, ip in enumerate(("10.0.0.5", "10.0.0.6", "10.0.0.5")):
         data = {"model": "arm-a", "litellm_call_id": f"d{i}", "messages": [{"role": "user", "content": "q"}],
-                "metadata": {"session_id": f"s{i}", "requester_ip_address": ip}}
+                "metadata": {**CHAT_ROUTE, "session_id": f"s{i}", "requester_ip_address": ip}}
         await cb.async_pre_call_hook(None, None, data, "acompletion")
         await cb.async_log_failure_event(failure_kwargs(f"d{i}"), None, datetime.now(), datetime.now())
         clock.now += 10.0
@@ -258,7 +264,7 @@ def test_length_quality_is_low() -> None:
 
 
 def success_kwargs(call_id: str, group: str = "arm-b", meta: dict | None = None) -> dict:
-    return {"litellm_call_id": call_id, "litellm_params": {"metadata": {"model_group": group, **(meta or {})}}}
+    return {"litellm_call_id": call_id, "litellm_params": {"metadata": {**CHAT_ROUTE, "model_group": group, **(meta or {})}}}
 
 
 @pytest.mark.asyncio
@@ -430,12 +436,13 @@ async def test_on_litellm_metadata_routes_the_identity_and_labels_come_from_lite
     cb = callback(clock)
     for i, lm in enumerate((verified("hermes", "g-m1"), {"requester_ip_address": "10.0.0.6"}, verified("hermes", "g-m2"))):
         kw = {"litellm_call_id": f"m{i}", "exception": http(503),
-              "litellm_params": {"metadata": {"user_id": "u-1", "model_group": "arm-a"}, "litellm_metadata": lm}}
+              "litellm_params": {"metadata": {"user_id": "u-1", "model_group": "arm-a"},
+                                 "litellm_metadata": {**MESSAGES_ROUTE, **lm}}}
         await cb.async_log_failure_event(kw, None, datetime.now(), datetime.now())
         clock.now += 10.0
     labelled = {"litellm_call_id": "m9", "litellm_params": {
         "metadata": {"user_id": "u-1", "model_group": "arm-b"},
-        "litellm_metadata": {**verified("labeller", "g-m9"), "loci_quality": 0.25}}}
+        "litellm_metadata": {**MESSAGES_ROUTE, **verified("labeller", "g-m9"), "loci_quality": 0.25}}}
     await cb.async_log_success_event(labelled, response("fine"), datetime.now(), datetime.now())
 
     assert excluded(cb.router) == {"arm-a": "unhealthy"}
@@ -449,7 +456,7 @@ async def test_on_litellm_metadata_routes_the_decision_reads_litellm_metadata() 
     for i, ip in enumerate(("10.0.0.5", "10.0.0.6", "10.0.0.5")):
         data = {"model": "arm-a", "litellm_call_id": f"v{i}", "messages": [{"role": "user", "content": "q"}],
                 "metadata": {"user_id": "u-1"},
-                "litellm_metadata": {"session_id": f"s{i}", "requester_ip_address": ip}}
+                "litellm_metadata": {**MESSAGES_ROUTE, "session_id": f"s{i}", "requester_ip_address": ip}}
         await cb.async_pre_call_hook(None, None, data, "anthropic_messages")
         await cb.async_log_failure_event(failure_kwargs(f"v{i}"), None, datetime.now(), datetime.now())
         clock.now += 10.0
@@ -459,6 +466,13 @@ async def test_on_litellm_metadata_routes_the_decision_reads_litellm_metadata() 
 
 CHAT_URL = "http://127.0.0.1:4000/chat/completions"
 MESSAGES_URL = "http://127.0.0.1:4000/v1/messages"
+
+
+def stamped(params: dict, url: str) -> dict:
+    """`params` with LiteLLM's route for `url` written into the field LiteLLM uses on it."""
+    key, route = ("metadata", CHAT_ROUTE) if url == CHAT_URL else ("litellm_metadata", MESSAGES_ROUTE)
+    params[key] = {**route, **params.get(key, {})}
+    return params
 
 
 @pytest.mark.parametrize("address, expected", [
@@ -479,10 +493,10 @@ async def test_a_caller_injected_litellm_metadata_counts_only_on_routes_that_use
     clock = Clock()
     cb = callback(clock)
     for i, ip in enumerate(("10.0.0.5", "10.0.0.6", "10.0.0.5")):
-        kw = {"litellm_call_id": f"i{i}", "exception": http(503), "litellm_params": {
+        kw = {"litellm_call_id": f"i{i}", "exception": http(503), "litellm_params": stamped({
             "proxy_server_request": {"url": url, "headers": {}},
             "metadata": {"model_group": "arm-a", "requester_ip_address": "127.0.0.1"},
-            "litellm_metadata": {"requester_ip_address": ip}}}
+            "litellm_metadata": {"requester_ip_address": ip}}, url)}
         await cb.async_log_failure_event(kw, None, datetime.now(), datetime.now())
         clock.now += 10.0
 
@@ -496,13 +510,13 @@ async def test_trust_fields_count_only_from_the_routes_proxy_holder(url, holder)
     cb = callback(clock)
     other = "litellm_metadata" if holder == "metadata" else "metadata"
     trusted_meta = {**verified("labeller", "g-t1"), "loci_quality": 0.25}
-    kw = {"litellm_call_id": "t1", "litellm_params": {
+    kw = {"litellm_call_id": "t1", "litellm_params": stamped({
         "proxy_server_request": {"url": url, "headers": {}},
-        holder: {"model_group": "arm-b"}, other: dict(trusted_meta)}}
+        holder: {"model_group": "arm-b"}, other: dict(trusted_meta)}, url)}
     await cb.async_log_success_event(kw, response("fine"), datetime.now(), datetime.now())
-    good = {"litellm_call_id": "t2", "litellm_params": {
+    good = {"litellm_call_id": "t2", "litellm_params": stamped({
         "proxy_server_request": {"url": url, "headers": {}},
-        holder: {"model_group": "arm-c", **trusted_meta}, other: {}}}
+        holder: {"model_group": "arm-c", **trusted_meta}, other: {}}, url)}
     await cb.async_log_success_event(good, response("fine"), datetime.now(), datetime.now())
 
     assert cb.router.cells.posterior("arm-b", "unclassified", "-") == (2.0, 1.0)     # label ignored: heuristic 1.0
@@ -519,9 +533,9 @@ async def test_a_label_and_its_attestation_must_both_be_in_the_proxy_holder(url,
     attestation = verified("labeller", "g-s1")
     inside, outside = ((attestation, {"loci_quality": 0.25}) if split == "label_outside_holder"
                        else ({"loci_quality": 0.25}, attestation))
-    kw = {"litellm_call_id": "s1", "litellm_params": {
+    kw = {"litellm_call_id": "s1", "litellm_params": stamped({
         "proxy_server_request": {"url": url, "headers": {}},
-        holder: {"model_group": "arm-b", **inside}, other: dict(outside)}}
+        holder: {"model_group": "arm-b", **inside}, other: dict(outside)}, url)}
 
     await cb.async_log_success_event(kw, response("fine"), datetime.now(), datetime.now())
 
@@ -533,10 +547,10 @@ async def test_a_label_and_its_attestation_must_both_be_in_the_proxy_holder(url,
 def test_the_pre_call_caller_reads_only_the_routes_proxy_holder(url, expected) -> None:
     # Chat route: the proxy's holder is `metadata` (a loopback peer, no identity); the body's `litellm_metadata`
     # is the caller's and must not name it. Messages route (the twin): `litellm_metadata` is the holder.
-    data = {"model": "m", "messages": [{"role": "user", "content": "hi"}],
-            "proxy_server_request": {"url": url, "headers": {}},
-            "metadata": {"requester_ip_address": "127.0.0.1"},
-            "litellm_metadata": {"requester_ip_address": "10.0.0.9"}}
+    data = stamped({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                    "proxy_server_request": {"url": url, "headers": {}},
+                    "metadata": {"requester_ip_address": "127.0.0.1"},
+                    "litellm_metadata": {"requester_ip_address": "10.0.0.9"}}, url)
 
     assert cr.request_from_data(data).caller == expected
 
@@ -551,3 +565,118 @@ def test_thread_and_assistant_routes_hold_the_proxy_fields_in_litellm_metadata(u
 
     container = {"proxy_server_request": {"url": url}, "metadata": {}, "litellm_metadata": {}}
     assert proxy_meta.holder_key(container) == expected
+
+
+# --- review fixes 2: the holder comes from LiteLLM's own route field, never from the (Host-built) URL -------
+
+# Starlette builds proxy_server_request.url from the Host header: `Host: 127.0.0.1:4000/v1/messages?` turns a
+# chat call's URL into ".../v1/messages?/chat/completions". LiteLLM's own route (scope["path"]) is written to
+# `user_api_key_request_route` in the field it uses as the holder.
+SPOOFED_URL = "http://127.0.0.1:4000/v1/messages?/chat/completions"
+
+
+@pytest.mark.parametrize("url", [SPOOFED_URL, CHAT_URL])
+def test_a_host_spoofed_url_does_not_move_the_holder(url) -> None:
+    # A real chat call: LiteLLM wrote its route and the peer into `metadata`; the caller injected a key hash into
+    # `litellm_metadata`. Whatever the URL says, the caller is the proxy's peer (loopback: anon).
+    data = {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "proxy_server_request": {"url": url, "headers": {}},
+            "metadata": {"user_api_key_request_route": "/chat/completions", "requester_ip_address": "127.0.0.1"},
+            "litellm_metadata": {"user_api_key_hash": "f" * 64}}
+    assert cr.request_from_data(data).caller == "anon"
+
+
+def test_the_honest_messages_call_reads_litellm_metadata() -> None:
+    # The twin: on /v1/messages LiteLLM writes its route and fields into `litellm_metadata`.
+    data = {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "proxy_server_request": {"url": MESSAGES_URL, "headers": {}},
+            "metadata": {"user_id": "provider-field"},
+            "litellm_metadata": {"user_api_key_request_route": "/v1/messages", "user_api_key_hash": "f" * 64}}
+    assert cr.request_from_data(data).caller == "keyhash:" + "f" * 12
+
+
+@pytest.mark.parametrize("metadata, litellm_metadata, expected", [
+    ({"user_api_key_request_route": "/chat/completions"}, {}, "metadata"),
+    ({}, {"user_api_key_request_route": "/v1/messages"}, "litellm_metadata"),
+    ({"user_api_key_request_route": "/v1/threads/{thread_id}/runs"}, {}, ""),          # names the other field
+    ({"user_api_key_request_route": "/chat/completions"},
+     {"user_api_key_request_route": "/v1/messages"}, ""),                              # both claim: forged
+    ({"user_api_key_request_route": "/v1/messages"},
+     {"user_api_key_request_route": "/v1/messages"}, "litellm_metadata"),              # LiteLLM's copy into metadata
+    ({}, {}, ""),                                                                     # no LiteLLM route at all
+])
+def test_the_trusted_holder_is_the_one_field_whose_litellm_route_names_it(metadata, litellm_metadata, expected):
+    from loci_litellm import proxy_meta
+
+    container = {"proxy_server_request": {"url": MESSAGES_URL}, "metadata": metadata, "litellm_metadata": litellm_metadata}
+    assert proxy_meta.trusted_key(container) == expected
+
+
+def _forged_chat_call() -> dict:
+    # LiteLLM's chat holder (route written by LiteLLM) plus a caller field that also claims itself.
+    return {"model": "arm-a", "messages": [{"role": "user", "content": "hi"}],
+            "metadata": {**CHAT_ROUTE, "requester_ip_address": "127.0.0.1"},
+            "litellm_metadata": {**MESSAGES_ROUTE, "user_api_key_hash": "f" * 64}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth, expected", [(NS(request_route="/chat/completions"), "metadata"), (None, "")])
+async def test_the_router_pre_call_hook_drops_a_route_the_caller_forged(monkeypatch, auth, expected) -> None:
+    # With LiteLLM's own route (user_api_key_dict.request_route) the forged claim is removed and the holder is
+    # unambiguous; without it (the twin) both fields still claim themselves and nothing is trusted.
+    monkeypatch.setenv("LOCI_ROUTER_SHADOW", "1")
+    seen: list = []
+    stay = NS(acted=False, model=None, decision_id="d0", slice="s")
+    hook = LociColonyRouter(router=NS(decide=lambda request: seen.append(request.caller) or stay))
+    data = _forged_chat_call()
+    await hook.async_pre_call_hook(auth, None, data, "acompletion")
+    assert (cr.proxy_meta.trusted_key(data), seen) == (expected, ["anon"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth, litellm_route", [(NS(request_route="/chat/completions"), None),
+                                                  (None, "/v1/messages")])
+async def test_the_governor_pre_call_hook_drops_a_route_the_caller_forged(auth, litellm_route) -> None:
+    from loci_litellm.governor import LociGovernor
+
+    admitted: list = []
+
+    class RecordingGovernor:
+        async def admit(self, data, call_type=None):
+            admitted.append(dict(data["litellm_metadata"]))
+            return None
+
+    data = _forged_chat_call()
+    await LociGovernor(governor=RecordingGovernor()).async_pre_call_hook(auth, None, data, "acompletion")
+    assert admitted == [{"user_api_key_hash": "f" * 64,
+                         **({} if litellm_route is None else {"user_api_key_request_route": litellm_route})}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route, field, untouched", [("/v1/messages", "litellm_metadata", "metadata"),
+                                                     ("/chat/completions", "metadata", "litellm_metadata")])
+async def test_the_router_marks_a_moved_request_in_the_routes_holder(monkeypatch, route, field, untouched) -> None:
+    monkeypatch.setenv("LOCI_ROUTER_SHADOW", "1")
+    moved = NS(acted=True, model="arm-c", decision_id="d1", slice="s")
+    hook = LociColonyRouter(router=NS(decide=lambda request: moved))
+    data = {"model": "arm-a", "messages": [{"role": "user", "content": "hi"}],
+            field: {"user_api_key_request_route": route}, untouched: {"user_id": "u-1"}}
+    await hook.async_pre_call_hook(NS(request_route=route), None, data, "acompletion")
+    assert (data["model"], data[field]["loci_router"], data[untouched]) == (
+        "arm-c", {"decision_id": "d1", "slice": "s"}, {"user_id": "u-1"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chat_holder_route, expected", [
+    (CHAT_ROUTE, (2.0, 1.0)),     # a chat call whose caller forged a /v1/messages claim: ambiguous, label ignored
+    ({}, (1.25, 1.75)),           # the twin, an honest /v1/messages call: the label counts
+])
+async def test_an_outcome_with_a_forged_holder_claim_trusts_nothing(chat_holder_route, expected) -> None:
+    clock = Clock()
+    cb = callback(clock)
+    kw = {"litellm_call_id": "fz", "litellm_params": {
+        "proxy_server_request": {"url": SPOOFED_URL, "headers": {}},
+        "metadata": {**chat_holder_route, "model_group": "arm-b"},
+        "litellm_metadata": {**MESSAGES_ROUTE, **verified("labeller", "g-fz"), "loci_quality": 0.25}}}
+    await cb.async_log_success_event(kw, response("fine"), datetime.now(), datetime.now())
+    assert cb.router.cells.posterior("arm-b", "unclassified", "-") == expected

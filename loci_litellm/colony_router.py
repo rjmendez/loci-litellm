@@ -301,7 +301,7 @@ def caller_of(metadata: Mapping, headers: Optional[Mapping] = None) -> str:
     Claimed names (`caller`, `x-loci-client`) and the User-Agent are deliberately ignored: one source rotating
     them is still one source. `headers` is accepted for call-site symmetry and not read.
 
-    `metadata` must be the proxy's own holder for the call (`proxy_meta.holder`), never a field the caller
+    `metadata` must be the proxy's own field for the call (`proxy_meta.trusted`), never a field the caller
     could have injected.
 
     A loopback, link-local or unspecified peer (also in IPv4-mapped IPv6 form) is no identity: every local
@@ -375,7 +375,7 @@ def request_from_data(data: Mapping) -> RouteRequest:
         delegated_write=bool(metadata.get("delegated_write")) or delegation in ("rw", "write"),
         cached_prefix=_has_cache_control(data) or bool(metadata.get("cached_prefix")),
         first_turn=_first_turn(data),
-        caller=caller_of(proxy_meta.holder(data), headers),
+        caller=caller_of(proxy_meta.trusted(data), headers),
         call_id=str(data.get("litellm_call_id") or ""),
         attested=attested_name(proxy_meta.holder(data)),
     )
@@ -1579,14 +1579,16 @@ class LociColonyRouter(CustomLogger):
         if not shadow_enabled() or not isinstance(data, dict):
             return None
         router = self.router
+        proxy_meta.pin(data, getattr(user_api_key_dict, "request_route", None))
         pinned = proxy_meta.holder(data).get("loci_explore_allowed") is False
         try:
             decision = router.decide(request_from_data(data))
             if not pinned and decision.acted and decision.model and decision.model != data.get("model"):
                 data["model"] = decision.model
-                metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+                key = proxy_meta.holder_key(data)      # not the provider's `metadata` on /v1/messages
+                metadata = data.get(key) if isinstance(data.get(key), dict) else {}
                 metadata["loci_router"] = {"decision_id": decision.decision_id, "slice": decision.slice}
-                data["metadata"] = metadata
+                data[key] = metadata
         except Exception as exc:
             router._counters["errors"] += 1
             logger.warning("loci colony_router: shadow decision failed, request unaffected: %r", exc)
@@ -1620,7 +1622,7 @@ class LociColonyRouter(CustomLogger):
             if isinstance(holder, Mapping) and isinstance(holder.get("headers"), Mapping):
                 headers = {str(k).lower(): v for k, v in holder["headers"].items()}
                 break
-        trusted = proxy_meta.holder(params) if params else proxy_meta.holder(kwargs)
+        trusted = proxy_meta.trusted(params) if params else proxy_meta.trusted(kwargs)
         return metadata, headers, trusted
 
     async def _outcome(self, kwargs: dict, ok: bool, start_time: Any, end_time: Any, response_obj: Any = None) -> None:
