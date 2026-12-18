@@ -82,18 +82,30 @@ def test_rerun_stores_nothing_and_the_key_is_stable(env):
     assert rec.calls[0]["metadata"]["cairn"]["idempotency_key"] == want == w.fact_key("p", "f1", "A")
 
 
-def test_a_changed_description_stores_again_and_supersedes_the_old_finding(env):
+def test_a_changed_description_supersedes_the_old_finding_and_restages_its_child(env):
     rec = Recorder()
     go(env, rec)
-    make_db_path = env[1]
-    conn = sqlite3.connect(make_db_path)
+    conn = sqlite3.connect(env[1])
     conn.execute("update facts set description='A2' where id='f1'")
     conn.commit()
     conn.close()
     summary = go(env, rec)
-    assert summary["stored"] == ["f1"] and summary["superseded"] == ["f1"]
-    assert rec.resolved == [{"investigation_id": "cairn-trials", "finding_id": "F1", "resolution": "superseded"}]
-    assert rec.calls[2]["text"] == "A2"
+    assert summary["stored"] == ["f1", "f2"] and summary["superseded"] == ["f1", "f2"]
+    assert [r["finding_id"] for r in rec.resolved] == ["F1", "F2"]
+    assert all(r["investigation_id"] == "cairn-trials" and r["resolution"] == "superseded" for r in rec.resolved)
+    assert rec.calls[2]["text"] == "A2" and rec.calls[3]["derived_from"] == ["F3"]       # child follows the new parent
+
+
+def test_changed_fact_without_a_resolve_callable_is_refused_before_any_write(env):
+    rec = Recorder()
+    go(env, rec)
+    conn = sqlite3.connect(env[1])
+    conn.execute("update facts set description='A2' where id='f1'")
+    conn.commit()
+    conn.close()
+    with pytest.raises(ValueError, match="resolve is None"):
+        w.run(env[1], "p", env[2], env[3], rec.store)
+    assert len(rec.calls) == 2
 
 
 def test_a_graded_fact_gets_a_second_finding_that_cites_the_first(env):
@@ -149,3 +161,140 @@ def test_a_fact_with_a_secret_is_refused_before_any_write(tmp_path):
     with pytest.raises(w.SecretInFact, match="fact f2"):
         w.run(db, "p", str(manifest), str(tmp_path / "l.json"), rec.store)
     assert rec.calls == []
+
+
+class Boom(RuntimeError):
+    pass
+
+
+def test_a_crash_mid_run_keeps_what_was_stored_so_the_rerun_does_not_duplicate(env):
+    rec = Recorder()
+    original = rec.store
+
+    def flaky(**kw):
+        if kw["source"] == "cairn:p/f2":
+            raise Boom("loci down")
+        return original(**kw)
+
+    with pytest.raises(Boom):
+        w.run(env[1], "p", env[2], env[3], flaky, resolve=rec.resolve)
+    assert [c["source"] for c in rec.calls] == ["cairn:p/f1"]
+    again = go(env, rec)
+    assert again["existing"] == ["f1"] and again["stored"] == ["f2"]
+    assert [c["source"] for c in rec.calls] == ["cairn:p/f1", "cairn:p/f2"]
+
+
+def test_a_crash_between_store_and_resolve_is_retried_not_duplicated(env):
+    rec = Recorder()
+    go(env, rec)
+    conn = sqlite3.connect(env[1])
+    conn.execute("update facts set description='A2' where id='f1'")
+    conn.commit()
+    conn.close()
+
+    def broken_resolve(**kw):
+        raise Boom("resolve failed")
+
+    with pytest.raises(Boom):
+        w.run(env[1], "p", env[2], env[3], rec.store, resolve=broken_resolve)
+    stored_before = len(rec.calls)
+    assert json.loads((env[0] / "ledger.json").read_text())["pending_resolve"] == ["F1"]
+    summary = go(env, rec)
+    assert rec.resolved[0]["finding_id"] == "F1"                      # the pending retire ran first
+    assert len(rec.calls) == stored_before + 1 and summary["stored"] == ["f2"]   # only the child; f1 is not duplicated
+
+
+@pytest.mark.parametrize("column", ["creator", "worker"])
+def test_a_secret_in_an_intent_field_is_refused(env, column):
+    conn = sqlite3.connect(env[1])
+    conn.execute(f"update intents set {column}='sk-ant-api03-' || '{'A' * 40}' where id='i1'")
+    conn.commit()
+    conn.close()
+    rec = Recorder()
+    with pytest.raises(w.SecretInFact):
+        go(env, rec)
+    assert rec.calls == []
+
+
+def test_a_secret_in_run_info_is_refused_and_clean_run_info_is_sent(env):
+    rec = Recorder()
+    with pytest.raises(w.SecretInFact):
+        go(env, rec, run_info={"worker_image": "sk-ant-api03-" + "A" * 40})
+    assert rec.calls == []
+    go(env, rec, run_info={"worker_image": "cairn-worker-slim:0.3"})
+    assert rec.calls[0]["metadata"]["cairn"]["worker_image"] == "cairn-worker-slim:0.3"
+
+
+@pytest.mark.parametrize("grade, match", [
+    ({"tier": "human_authored", "quality": 5}, "number in \\[0, 1\\]"),
+    ({"tier": "human_authored", "quality": "x"}, "number in \\[0, 1\\]"),
+    ({"tier": "human_authored"}, "number in \\[0, 1\\]"),
+    ({"tier": "human_authored", "quality": True}, "number in \\[0, 1\\]"),
+    ({"tier": "human_authored", "quality": float("nan")}, "number in \\[0, 1\\]"),
+    ("bad", "must be an object"),
+    ({"tier": "tool_verified", "quality": 1.0, "receipt_ids": "r"}, "needs receipt_ids"),
+])
+def test_bad_grades_are_refused_before_any_write(env, grade, match):
+    rec = Recorder()
+    with pytest.raises(ValueError, match=match):
+        go(env, rec, grades={"f1": grade})
+    assert rec.calls == []
+
+
+def test_a_grade_for_an_unstored_fact_is_reported(env):
+    summary = go(env, Recorder(), grades={"zz": {"tier": "human_authored", "quality": 1.0}})
+    assert summary["grades_unstored"] == ["zz"]
+
+
+def test_a_changed_grade_supersedes_the_old_grade_finding(env):
+    rec = Recorder()
+    go(env, rec, grades={"f1": {"tier": "human_authored", "quality": 1.0}})
+    go(env, rec, grades={"f1": {"tier": "deterministic_derived", "quality": 1.0}})
+    go(env, rec, grades={"f1": {"tier": "human_authored", "quality": 1.0}})
+    assert [c["evidence_provenance_tier"] for c in rec.calls[2:]] == ["human_authored", "deterministic_derived", "human_authored"]
+    assert [r["finding_id"] for r in rec.resolved] == ["F3", "F4"]
+    go(env, rec, grades={"f1": {"tier": "human_authored", "quality": 1}})            # 1 and 1.0 are the same grade
+    assert len(rec.calls) == 5
+
+
+def test_a_source_from_another_project_is_not_a_parent_and_is_reported(env):
+    conn = sqlite3.connect(env[1])
+    conn.execute("insert into facts values ('x', 'q', 'other')")
+    conn.execute("insert into intent_sources values ('i2', 'p', 'x')")
+    conn.commit()
+    conn.close()
+    rec = Recorder()
+    summary = go(env, rec)
+    assert rec.calls[1]["derived_from"] == ["F1"] and rec.calls[1]["metadata"]["cairn"]["source_fact_ids"] == ["f1"]
+    assert summary["unknown_sources"] == {"f2": ["x"]}
+
+
+def test_a_corrupt_or_misshapen_ledger_is_a_clear_error_and_nothing_is_written(env):
+    ledger = env[0] / "ledger.json"
+    for content, match in [("{not json", "not valid JSON"), ("[]", "wrong shape"), ('{"facts": []}', "wrong shape")]:
+        ledger.write_text(content)
+        rec = Recorder()
+        with pytest.raises(ValueError, match=match):
+            go(env, rec)
+        assert rec.calls == []
+    ledger.write_text("{}")
+    rec = Recorder()
+    go(env, rec)
+    assert len(rec.calls) == 2
+
+
+def test_a_cycle_in_cairn_facts_is_an_error(env):
+    conn = sqlite3.connect(env[1])
+    conn.execute("insert into intent_sources values ('i1', 'p', 'f2')")
+    conn.commit()
+    conn.close()
+    with pytest.raises(ValueError, match="cycle in Cairn facts"):
+        go(env, Recorder())
+
+
+def test_the_cli_only_plans_and_prints_the_plan(env, capsys):
+    tmp, db, manifest, ledger = env
+    assert w.main(["--db", db, "--project", "p", "--manifest", manifest, "--ledger", ledger, "--dry-run"]) == 0
+    assert json.loads(capsys.readouterr().out)["stored"] == ["f1", "f2"]
+    with pytest.raises(SystemExit):
+        w.main(["--db", db, "--project", "p", "--manifest", manifest, "--ledger", ledger])
