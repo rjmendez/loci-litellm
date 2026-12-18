@@ -121,3 +121,63 @@ def test_a_good_grade_loads(tmp_path):
     path = tmp_path / "g.json"
     path.write_text(json.dumps({"project": "p", "facts": {"f001": 0.5, "f002": 1}}), encoding="utf-8")
     assert cl.load_grades(str(path)) == ("p", {"f001": 0.5, "f002": 1.0})
+
+
+def test_a_partial_last_line_does_not_swallow_the_next_label(bundle):
+    tmp = bundle[0]
+    (tmp / "labels.jsonl").write_bytes(b'{"label_id":"zz","ar')
+    summary = run(bundle, [decision("a", UUID_I001), outcome("a", "arm-a")])
+    lines = (tmp / "labels.jsonl").read_text().splitlines()
+    assert lines[0] == '{"label_id":"zz","ar'
+    assert json.loads(lines[1])["arm"] == "arm-a" and summary["labels_new"] == 1
+    assert run(bundle, [decision("a", UUID_I001), outcome("a", "arm-a")])["labels_new"] == 0   # found on rerun
+
+
+def test_a_complete_last_line_gets_no_blank_line(bundle):
+    tmp = bundle[0]
+    (tmp / "labels.jsonl").write_text('{"label_id":"zz"}\n', encoding="utf-8")
+    run(bundle, [decision("a", UUID_I001), outcome("a", "arm-a")])
+    assert len((tmp / "labels.jsonl").read_text().splitlines()) == 2
+
+
+def test_bad_bytes_in_the_rows_file_count_as_invalid_rows(bundle):
+    tmp = bundle[0]
+    rows = tmp / "rows.jsonl"
+    rows.write_bytes(b"\xff\xfe junk\n" + decision("a", UUID_I001).encode() + b"\n" + outcome("a", "arm-a").encode() + b"\n")
+    summary = cl.run(bundle[1], bundle[2], bundle[3], str(tmp), rows=[str(rows)], labels_path=str(tmp / "l.jsonl"))
+    assert summary["rows_invalid"] == 1 and summary["labels_new"] == 1
+
+
+def test_a_bom_in_sessions_does_not_drop_the_first_task(bundle):
+    tmp = bundle[0]
+    (tmp / "sessions.txt").write_bytes(b"\xef\xbb\xbf" + f"{UUID_I001} i001\n".encode())
+    summary = run(bundle, [decision("a", UUID_I001), outcome("a", "arm-a")])
+    assert summary["labels_new"] == 1
+
+
+def test_a_regrade_is_reported_not_silently_dropped(bundle):
+    tmp = bundle[0]
+    rows = [decision("a", UUID_I001), outcome("a", "arm-a")]
+    run(bundle, rows)
+    (tmp / "grades.json").write_text(json.dumps({"project": "proj_x", "facts": {"f001": 0.0, "f002": 0.25}}))
+    again = run(bundle, rows)
+    assert again["labels_new"] == 0
+    assert again["labels_regrade_ignored"] == [{"fact": "f001", "task_class": "explore", "tier": "medium",
+                                                "arm": "arm-a", "written": 1.0, "grade_now": 0.0}]
+    (tmp / "grades.json").write_text(json.dumps({"project": "proj_x", "facts": {"f001": 1.0, "f002": 0.25}}))
+    assert run(bundle, rows)["labels_regrade_ignored"] == []                                 # same grade: quiet
+
+
+def test_a_missing_rows_file_and_a_typo_fact_are_reported(bundle):
+    tmp, db, sessions, grades = bundle
+    (tmp / "grades.json").write_text(json.dumps({"project": "proj_x", "facts": {"f001": 1.0, "f999": 1.0}}))
+    summary = cl.run(db, sessions, grades, str(tmp), rows=[str(tmp / "nope.jsonl")], labels_path=str(tmp / "l.jsonl"))
+    assert summary["rows_files_missing"] == [str(tmp / "nope.jsonl")]
+    assert summary["graded_facts_not_in_cairn"] == ["f999"]
+
+
+def test_a_huge_integer_grade_is_a_value_error(tmp_path):
+    path = tmp_path / "g.json"
+    path.write_text('{"project": "p", "facts": {"f1": ' + "9" * 400 + "}}", encoding="utf-8")
+    with pytest.raises(ValueError, match="must be a number in \\[0, 1\\]"):
+        cl.load_grades(str(path))

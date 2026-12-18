@@ -15,7 +15,10 @@ Inputs, all read-only:
 For every graded fact, every (task class, tier, arm) that made at least one successful call in a session of the
 intent that produced it gets ONE label with the fact's grade: credit by role, not per call. Reason tasks produce
 no fact and get no label. Rows of a client the governor did not verify (`attested_client`) are skipped, because
-session ids are caller claims; `--include-unattested` is the operator's explicit opt-in and marks each label
+session ids are caller claims. Attestation proves the caller is some governor-verified client, not that it is
+the Cairn worker: a verified client that knows a task's session id can earn labels for it, as with
+merge_labeller. All calls of a session count whatever their time. A grade is written once: a changed grade
+for an existing label is listed in `labels_regrade_ignored`, never appended; `--include-unattested` is the operator's explicit opt-in and marks each label
 `attested: false`. Labels go to `<LOCI_ROUTER_LEARN_DIR>/labels.jsonl` with a deterministic `label_id`, so a
 rerun appends nothing it already wrote. `--dry-run` writes nothing.
 
@@ -47,7 +50,7 @@ def label_id(project: str, fact: str, task_class: str, tier: str, arm: str) -> s
 def load_grades(path: str) -> tuple:
     """(project, {fact_id: quality}). A grade outside [0, 1], or not a number, is an error: a label must not
     be guessed."""
-    with open(path, encoding="utf-8") as handle:
+    with open(path, encoding="utf-8-sig") as handle:      # utf-8-sig: PowerShell writes a BOM
         data = json.load(handle)
     project = data.get("project") if isinstance(data, dict) else None
     facts = data.get("facts") if isinstance(data, dict) else None
@@ -55,9 +58,13 @@ def load_grades(path: str) -> tuple:
         raise ValueError("grades file needs a 'project' string and a 'facts' object")
     grades = {}
     for fact, quality in facts.items():
-        if isinstance(quality, bool) or not isinstance(quality, (int, float)) or not math.isfinite(quality) \
-                or not 0.0 <= quality <= 1.0:
-            raise ValueError(f"grade for {fact!r} must be a number in [0, 1], got {quality!r}")
+        try:
+            good = not isinstance(quality, bool) and isinstance(quality, (int, float)) and \
+                math.isfinite(quality) and 0.0 <= quality <= 1.0
+        except OverflowError:                              # an integer too large for a float
+            good = False
+        if not good:
+            raise ValueError(f"grade for {fact!r} must be a number in [0, 1], got {str(quality)[:40]!r}")
         grades[str(fact)] = float(quality)
     return project, grades
 
@@ -65,7 +72,7 @@ def load_grades(path: str) -> tuple:
 def load_sessions(path: str, salt: str = DEFAULT_SALT) -> dict:
     """{router session hash: intent id} from sessions.txt; a `reason` task has no intent and is skipped."""
     out = {}
-    with open(path, encoding="utf-8") as handle:
+    with open(path, encoding="utf-8-sig", errors="replace") as handle:
         for line in handle:
             parts = line.split()
             if len(parts) >= 2 and parts[1] != "reason":
@@ -86,8 +93,9 @@ def intent_facts(db_path: str, project: str) -> dict:
 def _rows(paths: Iterable[str], stats: dict) -> Iterable[dict]:
     for path in paths:
         try:
-            handle = open(path, encoding="utf-8")
+            handle = open(path, encoding="utf-8", errors="replace")   # a bad byte is an invalid row, not a crash
         except FileNotFoundError:
+            stats["rows_files_missing"].append(path)
             continue
         with handle:
             for line in handle:
@@ -100,20 +108,38 @@ def _rows(paths: Iterable[str], stats: dict) -> Iterable[dict]:
                     yield row
 
 
-def _existing_ids(path: str) -> set:
-    ids: set = set()
+def _existing(path: str) -> dict:
+    """{label_id: quality} of the labels already in the file; unreadable lines are skipped."""
+    found: dict = {}
     try:
-        with open(path, encoding="utf-8") as handle:
+        with open(path, encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 try:
                     item = json.loads(line)
                 except ValueError:
                     continue
                 if isinstance(item, dict) and item.get("label_id"):
-                    ids.add(item["label_id"])
+                    found[item["label_id"]] = item.get("quality")
     except FileNotFoundError:
         pass
-    return ids
+    return found
+
+
+def _end_the_partial_line(path: str) -> None:
+    """A crashed writer can leave a last line with no newline; the next append would glue onto it and both
+    labels would be lost. Terminate it first (the half line stays invalid, the new label is whole)."""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                return
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) == b"\n":
+                return
+    except FileNotFoundError:
+        return
+    with open(path, "ab") as handle:
+        handle.write(b"\n")
 
 
 def run(
@@ -126,7 +152,7 @@ def run(
     produced = intent_facts(db_path, project)
     rows = rows or [os.path.join(learn_dir, ROWS_FILE + ".1"), os.path.join(learn_dir, ROWS_FILE)]
     labels_path = labels_path or os.path.join(learn_dir, LABELS_FILE)
-    stats = {"rows_read": 0, "rows_invalid": 0}
+    stats: dict = {"rows_read": 0, "rows_invalid": 0, "rows_files_missing": []}
     decisions: dict = {}
     outcomes: list = []
     for row in _rows(rows, stats):
@@ -137,7 +163,9 @@ def run(
             outcomes.append(row)
     summary: dict = {"dry_run": dry_run, "project": project, "graded_facts": len(grades),
                      "calls_joined": 0, "calls_unattested_skipped": 0, "calls_failed": 0,
-                     "graded_facts_without_calls": [], "labels_new": 0, "labels_existing": 0, "labels": [], **stats}
+                     "graded_facts_without_calls": [], "graded_facts_not_in_cairn": sorted(
+                         f for f in grades if f not in set(produced.values())),
+                     "labels_regrade_ignored": [], "labels_new": 0, "labels_existing": 0, "labels": [], **stats}
     usage: dict = {}   # (fact, task_class, tier, arm) -> [calls, attested]
     for row in outcomes:
         decision = decisions.get(row.get("decision_id")) or {}
@@ -162,13 +190,19 @@ def run(
         entry[0] += 1
         entry[1] = entry[1] and attested
         summary["calls_joined"] += 1
-    existing = _existing_ids(labels_path)
+    existing = _existing(labels_path)
     for (fact, task_class, tier, arm), (calls, attested) in sorted(usage.items()):
         lid = label_id(project, fact, task_class, tier, arm)
         if lid in existing:
             summary["labels_existing"] += 1
+            if existing[lid] != grades[fact]:
+                # labels.jsonl is append-only and the router applies every label once: a changed grade is
+                # reported, not silently dropped. Re-grading means a new project id in the grades file.
+                summary["labels_regrade_ignored"].append(
+                    {"fact": fact, "task_class": task_class, "tier": tier, "arm": arm,
+                     "written": existing[lid], "grade_now": grades[fact]})
             continue
-        existing.add(lid)
+        existing[lid] = grades[fact]
         summary["labels"].append({
             "label_id": lid, "kind": "cairn_label", "project": project, "fact": fact,
             "task_class": task_class, "tier": tier, "arm": arm, "quality": grades[fact],
@@ -179,6 +213,8 @@ def run(
     summary["labels_new"] = len(summary["labels"])
     if not dry_run:
         now = time.time()
+        if summary["labels"]:
+            _end_the_partial_line(labels_path)
         for item in summary["labels"]:
             append_line(labels_path, json.dumps({**item, "ts": now}, separators=(",", ":"), sort_keys=True))
     return summary
