@@ -1,0 +1,486 @@
+"""The router learns from merges: shadow rows carry the session, the offline labeller turns a merged PR's
+session into one quality label per (session, task class, arm, tier), and the router replays and ingests
+those labels into the same cells as the per-call quality."""
+from __future__ import annotations
+
+import asyncio
+import json
+import random
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from loci_litellm import colony_router as cr
+from loci_litellm import merge_labeller as ml
+from loci_litellm.colony_router import CellStore, ColonyRouter, LabelFeed, LociColonyRouter, RouteRequest, ShadowRecorder
+
+
+def deployment(name: str, provider: str) -> dict:
+    info = {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002}
+    return {"model_name": name, "litellm_params": {"model": f"{provider}/{name}-impl"}, "model_info": info}
+
+
+MODEL_LIST = [deployment("arm-a", "prov-a"), deployment("arm-b", "prov-b"), deployment("arm-c", "prov-c")]
+REPO = "rjmendez/loci"
+MERGED_BRANCH = "feat/merged-work"
+UNMERGED_BRANCH = "feat/abandoned-work"
+MERGED_SESSION = f"{REPO}@{MERGED_BRANCH}"
+UNMERGED_SESSION = f"{REPO}@{UNMERGED_BRANCH}"
+MERGED_AT = "2026-12-17T12:00:00Z"
+MERGED_TS = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc).timestamp()
+CLOSED_AT = "2026-12-17T13:00:00Z"
+T0 = MERGED_TS - 3600.0
+
+
+class Clock:
+    def __init__(self, now: float = T0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def make_router(clock: Clock, rows_path: Path | None = None, **kw) -> ColonyRouter:
+    defaults = dict(arms_fn=lambda: MODEL_LIST, rng=random.Random(1), thompson_rng=random.Random(2),
+                    thompson_rate=0.0, clock=clock, cells=CellStore(min_n=1),
+                    recorder=ShadowRecorder(path=str(rows_path) if rows_path else None))
+    defaults.update(kw)
+    return ColonyRouter(**defaults)
+
+
+_CALLS = iter(range(1, 1_000_000))
+
+
+def call(router: ColonyRouter, session: str, task_class: str, arm: str, ok: bool = True, tier: str = "-") -> None:
+    """One real decision + outcome through the router (the rows the labeller reads are the router's own)."""
+    call_id = f"call-{next(_CALLS)}"
+    router.decide(RouteRequest(requested=arm, session_id=session, task_class=task_class, tier=tier, call_id=call_id))
+    router.observe_result(arm, ok, call_id=call_id, quality=1.0 if ok else 0.0)
+
+
+@pytest.fixture
+def learn(tmp_path: Path) -> Path:
+    """Shadow rows from the real router: the merged session used 2 roles x 3 arms (arm-a 4 times as a builder),
+    the abandoned session 1 role x 2 arms, and sessionless traffic used every arm in the scan role."""
+    learn_dir = tmp_path / "learn"
+    clock = Clock()
+    router = make_router(clock, learn_dir / cr.ROWS_FILE)
+    for task_class in ("build", "review"):
+        for arm in ("arm-a", "arm-b", "arm-c"):
+            for _ in range(4 if (task_class, arm) == ("build", "arm-a") else 1):
+                call(router, MERGED_SESSION, task_class, arm)
+                clock.now += 1.0
+    for arm in ("arm-a", "arm-b"):
+        call(router, UNMERGED_SESSION, "build", arm)
+    for arm in ("arm-a", "arm-b", "arm-c"):
+        call(router, "", "scan", arm)
+    router.recorder.flush()
+    return learn_dir
+
+
+class FakeGh:
+    """Recording stand-in for the `gh pr list` dependency (not the unit under test)."""
+
+    def __init__(self, merged: list, closed: list | None = None) -> None:
+        self.merged = merged
+        self.closed = closed if closed is not None else list(merged)
+        self.calls: list = []
+
+    def __call__(self, repo: str, state: str, limit: int) -> list:
+        self.calls.append((repo, state, limit))
+        return [dict(p) for p in (self.merged if state == "merged" else self.closed)]
+
+
+MERGED_PR = {"number": 41, "headRefName": MERGED_BRANCH, "mergedAt": MERGED_AT, "closedAt": MERGED_AT,
+             "mergeCommit": {"oid": "a" * 40}}
+UNMERGED_PR = {"number": 42, "headRefName": UNMERGED_BRANCH, "mergedAt": None, "closedAt": CLOSED_AT,
+               "mergeCommit": None}
+
+
+def gh() -> FakeGh:
+    return FakeGh([MERGED_PR], [MERGED_PR, UNMERGED_PR])
+
+
+def read_labels(learn_dir: Path) -> list:
+    path = learn_dir / ml.LABELS_FILE
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+
+def roles(labels: list) -> set:
+    return {(l["session_hash"], l["task_class"], l["arm"], l["tier"], l["quality"], l["pr"]) for l in labels}
+
+
+MERGED_HASH = cr.session_hash(MERGED_SESSION)
+UNMERGED_HASH = cr.session_hash(UNMERGED_SESSION)
+SIX = {(MERGED_HASH, tc, arm, "-", 1.0, 41) for tc in ("build", "review") for arm in ("arm-a", "arm-b", "arm-c")}
+
+
+# --- (a) rows carry the session -----------------------------------------------------------------
+
+def test_decision_and_outcome_rows_carry_session_hash_call_id_task_class_tier_and_arm() -> None:
+    router = make_router(Clock())
+    router.decide(RouteRequest(requested="arm-b", session_id=MERGED_SESSION, task_class="review", tier="t2",
+                               call_id="c-1"))
+    router.observe_result("arm-b", True, call_id="c-1", quality=1.0)
+    decision, outcome = router.recorder.rows()
+    assert (decision["kind"], decision["session_hash"], decision["call_id"], decision["task_class"], decision["tier"]) \
+        == ("decision", MERGED_HASH, "c-1", "review", "t2")
+    assert {k: outcome[k] for k in ("kind", "session_hash", "call_id", "task_class", "tier", "arm")} == {
+        "kind": "outcome", "session_hash": MERGED_HASH, "call_id": "c-1", "task_class": "review", "tier": "t2",
+        "arm": "arm-b"}
+
+
+def test_a_call_without_a_session_records_an_empty_session_hash() -> None:
+    router = make_router(Clock())
+    router.decide(RouteRequest(requested="arm-b", task_class="review", call_id="c-2"))
+    router.observe_result("arm-b", True, call_id="c-2", quality=1.0)
+    assert [r["session_hash"] for r in router.recorder.rows()] == ["", ""]
+
+
+def _success_kwargs(call_id: str, headers: dict | None) -> dict:
+    params: dict = {"metadata": {"model_group": "arm-a"}}
+    if headers is not None:
+        params["proxy_server_request"] = {"headers": headers}
+    return {"litellm_call_id": call_id, "litellm_params": params}
+
+
+def test_an_outcome_with_no_pending_decision_takes_the_session_from_the_x_loci_session_header(monkeypatch) -> None:
+    monkeypatch.setenv("LOCI_ROUTER_SHADOW", "1")
+    callback = LociColonyRouter(make_router(Clock()))
+    reply = type("R", (), {"choices": [type("C", (), {"message": type("M", (), {"content": "ok", "tool_calls": None})(),
+                                                        "finish_reason": "stop"})()]})()
+    asyncio.run(callback.async_log_success_event(
+        _success_kwargs("orphan-1", {"X-Loci-Session": MERGED_SESSION, "x-loci-task-class": "build"}), reply, None, None))
+    asyncio.run(callback.async_log_success_event(_success_kwargs("orphan-2", {}), reply, None, None))
+    rows = callback.router.recorder.rows()
+    assert [(r["call_id"], r["session_hash"], r["task_class"]) for r in rows] == [
+        ("orphan-1", MERGED_HASH, "build"), ("orphan-2", "", "unclassified")]
+
+
+# --- (b) the merge labeller ---------------------------------------------------------------------
+
+def test_a_merged_session_with_two_roles_and_three_arms_gets_exactly_six_labels(learn: Path) -> None:
+    fake = gh()
+    summary = ml.run([REPO], str(learn), fetch=fake)
+    labels = read_labels(learn)
+    assert roles(labels) == SIX
+    assert len(labels) == 6 and summary["labels_new"] == 6
+    assert len({l["label_id"] for l in labels}) == 6
+    assert {(l["repo"], l["merge_commit"], l["source"]) for l in labels} == {(REPO, "a" * 40, "merged")}
+    assert fake.calls == [(REPO, "merged", 100)]
+
+
+def test_an_arm_used_many_times_in_one_role_is_credited_once(learn: Path) -> None:
+    ml.run([REPO], str(learn), fetch=gh())
+    build_a = [l for l in read_labels(learn) if (l["task_class"], l["arm"]) == ("build", "arm-a")]
+    assert [(l["calls"], l["quality"]) for l in build_a] == [(4, 1.0)]
+
+
+def test_a_rerun_adds_no_labels_even_without_the_high_water_mark(learn: Path) -> None:
+    ml.run([REPO], str(learn), fetch=gh())
+    first = (learn / ml.LABELS_FILE).read_bytes()
+    again = ml.run([REPO], str(learn), fetch=gh())
+    assert (again["labels_new"], again["prs_merged"]) == (0, 0)       # the high-water mark skipped the PR
+    (learn / ml.STATE_FILE).unlink()
+    without_state = ml.run([REPO], str(learn), fetch=gh())
+    assert (without_state["labels_new"], without_state["labels_existing"], without_state["prs_merged"]) == (0, 6, 1)
+    assert (learn / ml.LABELS_FILE).read_bytes() == first
+
+
+def test_label_ids_are_deterministic_across_learn_dirs(learn: Path, tmp_path: Path) -> None:
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / cr.ROWS_FILE).write_bytes((learn / cr.ROWS_FILE).read_bytes())
+    ml.run([REPO], str(learn), fetch=gh())
+    ml.run([REPO], str(other), fetch=gh())
+    assert sorted(l["label_id"] for l in read_labels(learn)) == sorted(l["label_id"] for l in read_labels(other))
+
+
+def test_a_closed_unmerged_pr_gives_no_label_by_default(learn: Path) -> None:
+    fake = gh()
+    ml.run([REPO], str(learn), fetch=fake)
+    assert UNMERGED_HASH not in {l["session_hash"] for l in read_labels(learn)}
+    assert [c[1] for c in fake.calls] == ["merged"]
+
+
+def test_with_label_unmerged_a_closed_unmerged_pr_gives_quality_zero_for_its_roles(learn: Path) -> None:
+    fake = gh()
+    summary = ml.run([REPO], str(learn), fetch=fake, label_unmerged=True)
+    labels = read_labels(learn)
+    assert roles(labels) == SIX | {(UNMERGED_HASH, "build", arm, "-", 0.0, 42) for arm in ("arm-a", "arm-b")}
+    assert {l["source"] for l in labels if l["pr"] == 42} == {"closed"}
+    assert (summary["labels_new"], summary["prs_closed_unmerged"]) == (8, 1)
+    assert [c[1] for c in fake.calls] == ["merged", "closed"]
+
+
+def test_rows_without_a_session_are_never_labelled(learn: Path) -> None:
+    ml.run([REPO], str(learn), fetch=gh(), label_unmerged=True)
+    assert "scan" not in {l["task_class"] for l in read_labels(learn)}
+    assert ml.run([REPO], str(learn), fetch=gh())["rows_without_session"] == 6   # 3 decisions + 3 outcomes
+
+
+def test_the_same_scan_traffic_is_labelled_once_it_carries_the_merged_session(learn: Path) -> None:
+    clock = Clock(T0 + 100)
+    router = make_router(clock, learn / cr.ROWS_FILE)
+    call(router, MERGED_SESSION, "scan", "arm-c")
+    router.recorder.flush()
+    ml.run([REPO], str(learn), fetch=gh())
+    assert (MERGED_HASH, "scan", "arm-c", "-", 1.0, 41) in roles(read_labels(learn))
+
+
+def test_an_arm_whose_every_call_in_the_role_failed_is_not_credited(tmp_path: Path) -> None:
+    learn = tmp_path / "learn"
+    router = make_router(Clock(), learn / cr.ROWS_FILE)
+    call(router, MERGED_SESSION, "build", "arm-a", ok=False)
+    call(router, MERGED_SESSION, "build", "arm-b", ok=False)
+    call(router, MERGED_SESSION, "build", "arm-b", ok=True)
+    router.recorder.flush()
+    ml.run([REPO], str(learn), fetch=gh())
+    assert roles(read_labels(learn)) == {(MERGED_HASH, "build", "arm-b", "-", 1.0, 41)}
+
+
+def test_calls_after_the_merge_are_not_credited_to_it(tmp_path: Path) -> None:
+    learn = tmp_path / "learn"
+    clock = Clock(MERGED_TS + 60)
+    router = make_router(clock, learn / cr.ROWS_FILE)
+    call(router, MERGED_SESSION, "build", "arm-a")
+    clock.now = MERGED_TS - 60
+    call(router, MERGED_SESSION, "build", "arm-b")
+    router.recorder.flush()
+    ml.run([REPO], str(learn), fetch=gh())
+    assert roles(read_labels(learn)) == {(MERGED_HASH, "build", "arm-b", "-", 1.0, 41)}
+
+
+def test_dry_run_writes_nothing_and_reports_the_labels_it_would_write(learn: Path) -> None:
+    before = sorted(p.name for p in learn.iterdir())
+    summary = ml.run([REPO], str(learn), fetch=gh(), dry_run=True)
+    assert sorted(p.name for p in learn.iterdir()) == before == [cr.ROWS_FILE]
+    assert roles(summary["labels"]) == SIX
+    assert (summary["labels_new"], summary["dry_run"]) == (6, True)
+
+
+def test_a_real_run_writes_the_labels_and_the_high_water_mark(learn: Path) -> None:
+    ml.run([REPO], str(learn), fetch=gh())
+    assert sorted(p.name for p in learn.iterdir()) == sorted([cr.ROWS_FILE, ml.LABELS_FILE, ml.STATE_FILE])
+    state = json.loads((learn / ml.STATE_FILE).read_text(encoding="utf-8"))
+    assert state == {"version": 1, "repos": {REPO: {"merged": MERGED_AT}}}
+
+
+def test_the_rotated_rows_file_is_read_too(learn: Path) -> None:
+    (learn / cr.ROWS_FILE).rename(learn / (cr.ROWS_FILE + ".1"))
+    ml.run([REPO], str(learn), fetch=gh())
+    assert roles(read_labels(learn)) == SIX
+
+
+def test_gh_fetch_runs_gh_pr_list_with_the_fields_the_labeller_needs() -> None:
+    seen: list = []
+
+    def runner(argv, **kw):
+        seen.append((argv, kw.get("timeout")))
+        return type("P", (), {"returncode": 0, "stdout": json.dumps([MERGED_PR]), "stderr": ""})()
+
+    assert ml.gh_fetch(REPO, "merged", 50, runner=runner) == [MERGED_PR]
+    assert seen == [(["gh", "pr", "list", "--repo", REPO, "--state", "merged", "--limit", "50", "--json",
+                      "number,headRefName,mergedAt,closedAt,mergeCommit"], 60)]
+
+
+def test_gh_fetch_raises_when_gh_fails() -> None:
+    def runner(argv, **kw):
+        return type("P", (), {"returncode": 1, "stdout": "", "stderr": "HTTP 404"})()
+
+    with pytest.raises(ml.GhError, match="gh pr list .* failed .*HTTP 404"):
+        ml.gh_fetch(REPO, "merged", 50, runner=runner)
+
+
+def test_a_repo_whose_gh_call_fails_is_reported_and_the_others_still_label(learn: Path) -> None:
+    def fetch(repo, state, limit):
+        if repo == "rjmendez/broken":
+            raise ml.GhError("gh pr list --repo rjmendez/broken failed (1): HTTP 404")
+        return gh()(repo, state, limit)
+
+    summary = ml.run(["rjmendez/broken", REPO], str(learn), fetch=fetch)
+    assert summary["errors"] == {"rjmendez/broken": "gh pr list --repo rjmendez/broken failed (1): HTTP 404"}
+    assert roles(read_labels(learn)) == SIX
+
+
+def test_cli_dry_run_prints_the_summary_and_writes_nothing(learn: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setattr(ml, "gh_fetch", gh())
+    assert ml.main(["--repo", REPO, "--learn-dir", str(learn), "--dry-run"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert (out["labels_new"], out["dry_run"], len(out["labels"])) == (6, True, 6)
+    assert sorted(p.name for p in learn.iterdir()) == [cr.ROWS_FILE]
+
+
+def test_cli_without_a_repo_is_a_usage_error(learn: Path, monkeypatch, capsys) -> None:
+    monkeypatch.delenv("LOCI_ROUTER_LABEL_REPOS", raising=False)
+    assert ml.main(["--learn-dir", str(learn)]) == 2
+    assert "no repo" in capsys.readouterr().err
+    monkeypatch.setenv("LOCI_ROUTER_LABEL_REPOS", REPO)
+    monkeypatch.setattr(ml, "gh_fetch", gh())
+    assert ml.main(["--learn-dir", str(learn), "--dry-run"]) == 0
+
+
+# --- (c) weights, replay and live ingestion ---------------------------------------------------
+
+def test_observe_with_a_weight_adds_that_many_pseudo_counts_in_one_discount_step() -> None:
+    cells = CellStore(min_n=1, discount=0.5)
+    cells.observe("arm-a", "build", "-", 1.0)
+    cells.observe("arm-a", "build", "-", 1.0, weight=20.0)
+    # after the first: (2, 1); then alpha = 1 + (2 - 1) * 0.5 + 20 = 21.5, beta = 1 + 0 * 0.5 + 0 = 1
+    assert cells.posterior("arm-a", "build", "-") == (21.5, 1.0)
+    assert cells.n("arm-a", "build", "-") == 2
+
+
+def test_observe_without_a_weight_is_one_pseudo_count() -> None:
+    cells = CellStore(min_n=1, discount=0.5)
+    cells.observe("arm-a", "build", "-", 1.0)
+    cells.observe("arm-a", "build", "-", 0.0)
+    assert cells.posterior("arm-a", "build", "-") == (1.5, 2.0)
+
+
+def test_observe_rejects_a_non_positive_weight() -> None:
+    with pytest.raises(ValueError, match="weight must be a positive number"):
+        CellStore().observe("arm-a", "build", "-", 1.0, weight=0)
+
+
+def label(label_id: str, arm: str = "arm-a", task_class: str = "build", quality: float = 1.0) -> dict:
+    return {"label_id": label_id, "arm": arm, "task_class": task_class, "tier": "-", "quality": quality}
+
+
+def write_labels(path: Path, labels: list, mode: str = "w") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, mode, encoding="utf-8", newline="\n") as handle:
+        for item in labels:
+            handle.write(json.dumps(item) + "\n")
+
+
+def test_a_new_router_replays_the_labels_file_into_its_cells(tmp_path: Path) -> None:
+    path = tmp_path / "labels.jsonl"
+    write_labels(path, [label("L1"), label("L2", arm="arm-b", quality=0.0)])
+    router = make_router(Clock(), labels=LabelFeed(str(path), weight=10.0, interval_s=30.0))
+    assert router.cells.posterior("arm-a", "build", "-") == (11.0, 1.0)
+    assert router.cells.posterior("arm-b", "build", "-") == (1.0, 11.0)
+    assert router.stats()["labels_applied"] == 2
+
+
+def test_a_restart_replays_labels_to_identical_cell_values(tmp_path: Path) -> None:
+    path = tmp_path / "labels.jsonl"
+    write_labels(path, [label("L1")])
+    clock = Clock()
+    live = make_router(clock, labels=LabelFeed(str(path), weight=10.0, interval_s=30.0))
+    write_labels(path, [label("L2", arm="arm-c", task_class="review"), label("L3", quality=0.0)], mode="a")
+    clock.now += 30.0
+    assert live.ingest_labels() == 2
+    restarted = make_router(Clock(), labels=LabelFeed(str(path), weight=10.0, interval_s=30.0))
+    assert dict(restarted.cells._cells) == dict(live.cells._cells)
+    assert restarted.cells.posterior("arm-a", "build", "-") == (1.0 + 10.0 * 0.995, 1.0 + 10.0)
+
+
+def test_an_appended_label_is_ingested_exactly_once(tmp_path: Path) -> None:
+    path = tmp_path / "labels.jsonl"
+    write_labels(path, [label("L1")])
+    clock = Clock()
+    router = make_router(clock, labels=LabelFeed(str(path), weight=10.0, interval_s=30.0))
+    write_labels(path, [label("L2", arm="arm-b"), label("L1")], mode="a")     # L1 again: a duplicate line
+    clock.now += 30.0
+    assert router.ingest_labels() == 1
+    clock.now += 30.0
+    assert router.ingest_labels() == 0
+    assert router.cells.posterior("arm-a", "build", "-") == (11.0, 1.0)
+    assert router.cells.posterior("arm-b", "build", "-") == (11.0, 1.0)
+    assert (router.stats()["labels_applied"], router.stats()["labels_duplicate"]) == (2, 1)
+
+
+def test_the_labels_file_is_not_read_again_before_the_poll_interval(tmp_path: Path) -> None:
+    path = tmp_path / "labels.jsonl"
+    write_labels(path, [label("L1")])
+    clock = Clock()
+    router = make_router(clock, labels=LabelFeed(str(path), weight=10.0, interval_s=30.0))
+    write_labels(path, [label("L2", arm="arm-b")], mode="a")
+    clock.now += 29.0
+    assert router.ingest_labels() == 0
+    clock.now += 1.0
+    assert router.ingest_labels() == 1
+
+
+def test_a_half_written_line_waits_for_its_newline(tmp_path: Path) -> None:
+    path = tmp_path / "labels.jsonl"
+    write_labels(path, [label("L1")])
+    clock = Clock()
+    router = make_router(clock, labels=LabelFeed(str(path), weight=10.0, interval_s=30.0))
+    text = json.dumps(label("L2", arm="arm-b"))
+    with open(path, "a", encoding="utf-8", newline="\n") as handle:
+        handle.write(text[:10])
+    clock.now += 30.0
+    assert router.ingest_labels() == 0
+    with open(path, "a", encoding="utf-8", newline="\n") as handle:
+        handle.write(text[10:] + "\n")
+    clock.now += 30.0
+    assert router.ingest_labels() == 1
+    assert router.cells.posterior("arm-b", "build", "-") == (11.0, 1.0)
+
+
+@pytest.mark.parametrize("bad", [
+    {"label_id": "B1", "arm": "arm-a", "task_class": "build", "tier": "-", "quality": 1.5},
+    {"label_id": "B2", "arm": "", "task_class": "build", "tier": "-", "quality": 1.0},
+    {"arm": "arm-a", "task_class": "build", "tier": "-", "quality": 1.0},
+    "not a label",
+])
+def test_an_invalid_label_is_counted_and_not_applied(tmp_path: Path, bad) -> None:
+    path = tmp_path / "labels.jsonl"
+    path.write_text((json.dumps(bad) if not isinstance(bad, str) else bad) + "\n" + json.dumps(label("OK")) + "\n",
+                    encoding="utf-8")
+    router = make_router(Clock(), labels=LabelFeed(str(path), weight=10.0, interval_s=30.0))
+    assert (router.stats()["labels_invalid"], router.stats()["labels_applied"]) == (1, 1)
+    assert router.cells.posterior("arm-a", "build", "-") == (11.0, 1.0)
+
+
+def test_a_finished_call_ingests_labels_appended_while_the_router_runs(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("LOCI_ROUTER_SHADOW", "1")
+    path = tmp_path / "labels.jsonl"
+    clock = Clock()
+    callback = LociColonyRouter(make_router(clock, labels=LabelFeed(str(path), weight=10.0, interval_s=30.0)))
+    write_labels(path, [label("L1", arm="arm-c", task_class="review")])
+    clock.now += 30.0
+    kwargs = {"litellm_call_id": "x", "exception": type("Http503", (Exception,), {"status_code": 503})("503"),
+              "litellm_params": {"metadata": {"model_group": "arm-a"}}}
+    asyncio.run(callback.async_log_failure_event(kwargs, None, None, None))
+    assert callback.router.cells.posterior("arm-c", "review", "-") == (11.0, 1.0)
+
+
+def test_the_router_from_env_replays_labels_from_the_learn_dir_with_the_configured_weight(tmp_path, monkeypatch) -> None:
+    learn_dir = tmp_path / "learn"
+    write_labels(learn_dir / cr.LABELS_FILE, [label("L1")])
+    for name in ("LOCI_ROUTER_CANARY_SHARE", "LOCI_ROUTER_SNAPSHOT", "LOCI_ROUTER_PAUSE_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LOCI_ROUTER_LEARN_DIR", str(learn_dir))
+    monkeypatch.setenv("LOCI_ROUTER_LABEL_WEIGHT", "5")
+    router = cr._router_from_env()
+    assert (router.cells._cells[("arm-a", "build", "-")][:2], router.stats()["labels_applied"]) == ([6.0, 1.0], 1)
+    monkeypatch.delenv("LOCI_ROUTER_LABEL_WEIGHT")
+    assert cr._router_from_env().cells._cells[("arm-a", "build", "-")][:2] == [21.0, 1.0]   # default weight 20
+
+
+def test_without_a_learn_dir_the_router_reads_no_labels(monkeypatch) -> None:
+    for name in ("LOCI_ROUTER_CANARY_SHARE", "LOCI_ROUTER_SNAPSHOT", "LOCI_ROUTER_PAUSE_FILE", "LOCI_ROUTER_LEARN_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    router = cr._router_from_env()
+    assert (router.labels, router.ingest_labels(), len(router.cells)) == (None, 0, 0)
+
+
+def test_the_labeller_output_feeds_the_router_end_to_end(learn: Path) -> None:
+    ml.run([REPO], str(learn), fetch=gh())
+    router = make_router(Clock(), labels=LabelFeed(str(learn / ml.LABELS_FILE), weight=20.0, interval_s=30.0))
+    assert {k: tuple(v) for k, v in router.cells._cells.items()} == {
+        (arm, tc, "-"): (21.0, 1.0, 1) for tc in ("build", "review") for arm in ("arm-a", "arm-b", "arm-c")}
+
+
+def test_role_usage_keeps_only_rows_with_a_session(learn: Path) -> None:
+    stats = {"rows_read": 0, "rows_invalid": 0, "rows_without_session": 0}
+    usage = ml.role_usage([str(learn / cr.ROWS_FILE)], stats)
+    assert sorted(usage) == sorted([MERGED_HASH, UNMERGED_HASH])
+    assert sorted(usage[MERGED_HASH]) == sorted((tc, "-", arm) for tc in ("build", "review")
+                                                for arm in ("arm-a", "arm-b", "arm-c"))
+    assert [ok for _, ok in usage[MERGED_HASH][("build", "-", "arm-a")]] == [True] * 4
+    assert (stats["rows_read"], stats["rows_without_session"]) == (28, 6)   # 14 calls x (decision + outcome)

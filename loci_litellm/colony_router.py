@@ -39,6 +39,9 @@ Outcomes (success and failure callbacks) feed two learning signals, still shadow
     A finite number in [0, 1] in the request metadata `loci_quality` overrides it (`quality_labels`); any other
     value there is ignored and counted (`quality_label_invalid`).
 All router state (channels, quorum logs, cells, pending decisions) is in memory and is lost on restart.
+Merge labels (loci_litellm.merge_labeller: one quality label per merged PR session role) in
+<LOCI_ROUTER_LEARN_DIR>/labels.jsonl are replayed into the cells at start and tailed from the outcome path (LabelFeed),
+each label_id once per process, with LOCI_ROUTER_LABEL_WEIGHT pseudo-counts per label.
 
 Canary (inert by default). The learned rule routes a request only when ALL of these hold: the router is not rolled
 back, LOCI_ROUTER_CANARY_SHARE is 0.1, 0.5 or 0.9 (default 0: never), a valid frozen incumbent snapshot is loaded
@@ -88,6 +91,9 @@ LAGRANGE_INTERVAL_S = 300.0
 LAGRANGE_ETA = 0.5
 DEFAULT_SALT = "loci-router-v1"
 ROWS_FILE = "shadow_rows.jsonl"
+LABELS_FILE = "labels.jsonl"      # merge labels (loci_litellm.merge_labeller); replayed at start, tailed while running
+LABEL_WEIGHT = 20.0               # pseudo-counts one merge label adds to its cell (LOCI_ROUTER_LABEL_WEIGHT)
+LABEL_POLL_S = 30.0               # the outcome path looks at the labels file at most this often (LOCI_ROUTER_LABEL_POLL_S)
 
 # Providers that are billed per seat, not per token: never arms (extend with LOCI_ROUTER_EXCLUDE_PROVIDERS).
 SEAT_BILLED_PROVIDERS = frozenset({"github_copilot", "copilot"})
@@ -429,15 +435,19 @@ class CellStore:
         self.evicted = 0
         self._cells: "OrderedDict[tuple, list]" = OrderedDict()
 
-    def observe(self, arm_id: str, task_class: str, tier: str, quality: float) -> None:
-        """A labelled outcome with quality in [0, 1]."""
+    def observe(self, arm_id: str, task_class: str, tier: str, quality: float, weight: float = 1.0) -> None:
+        """A labelled outcome with quality in [0, 1]. `weight` pseudo-counts are added in ONE discount step and
+        the outcome counts once toward `min_n`: a merge label (weight LABEL_WEIGHT) outweighs a single call
+        without decaying the cell's other evidence `weight` times or proving a cell on its own."""
         if not (isinstance(quality, (int, float)) and 0.0 <= quality <= 1.0):
             raise ValueError(f"quality must be within [0, 1], got {quality!r}")
+        if not (isinstance(weight, (int, float)) and math.isfinite(weight) and weight > 0):
+            raise ValueError(f"weight must be a positive number, got {weight!r}")
         key = (arm_id, task_class, tier)
         cell = self._cells.setdefault(key, [PRIOR, PRIOR, 0])
         self._cells.move_to_end(key)
-        cell[0] = PRIOR + (cell[0] - PRIOR) * self.discount + quality
-        cell[1] = PRIOR + (cell[1] - PRIOR) * self.discount + (1.0 - quality)
+        cell[0] = PRIOR + (cell[0] - PRIOR) * self.discount + weight * quality
+        cell[1] = PRIOR + (cell[1] - PRIOR) * self.discount + weight * (1.0 - quality)
         cell[2] += 1
         while len(self._cells) > self.max_cells:
             self._cells.popitem(last=False)
@@ -465,6 +475,82 @@ class CellStore:
 
     def state_bytes(self) -> int:
         return len(json.dumps([[*k, *v] for k, v in self._cells.items()]).encode("utf-8"))
+
+
+class LabelFeed:
+    """Applies merge labels (one JSON object per line: label_id, arm, task_class, tier, quality) from an
+    append-only file to a CellStore, each label_id at most once per process. `poll(force=True)` replays the
+    whole file (router start); afterwards `poll()` reads only bytes appended since the last read, and only
+    when `interval_s` has passed, so the outcome path pays one clock comparison per call. A half-written last
+    line is left for the next read. A file that shrank (replaced) is re-read from the start; the seen ids keep
+    that exactly-once."""
+
+    def __init__(self, path: str, weight: float = LABEL_WEIGHT, interval_s: float = LABEL_POLL_S) -> None:
+        self.path = path
+        self.weight = float(weight)
+        self.interval_s = float(interval_s)
+        self.applied = 0
+        self.duplicate = 0
+        self.invalid = 0
+        self.read_errors = 0
+        self._offset = 0
+        self._seen: set = set()
+        self._last: Optional[float] = None
+
+    def poll(self, cells: "CellStore", now: float, force: bool = False) -> int:
+        if not force and self._last is not None and now - self._last < self.interval_s:
+            return 0
+        self._last = now
+        try:
+            size = os.path.getsize(self.path)
+        except FileNotFoundError:
+            return 0
+        except OSError as exc:
+            self.read_errors += 1
+            logger.warning("loci colony_router: could not stat the labels file: %r", exc)
+            return 0
+        if size < self._offset:
+            self._offset = 0
+        if size == self._offset:
+            return 0
+        try:
+            with open(self.path, "rb") as handle:
+                handle.seek(self._offset)
+                chunk = handle.read(size - self._offset)
+        except OSError as exc:
+            self.read_errors += 1
+            logger.warning("loci colony_router: could not read the labels file: %r", exc)
+            return 0
+        end = chunk.rfind(b"\n")
+        if end < 0:
+            return 0
+        self._offset += end + 1
+        applied = 0
+        for raw in chunk[:end].split(b"\n"):
+            if raw.strip():
+                applied += self._apply(cells, raw)
+        return applied
+
+    def _apply(self, cells: "CellStore", raw: bytes) -> int:
+        try:
+            item = json.loads(raw)
+            label_id, arm = item["label_id"], item["arm"]
+            task_class, tier, quality = item["task_class"], item["tier"], item["quality"]
+            if not all(isinstance(v, str) and v for v in (label_id, arm, task_class, tier)):
+                raise ValueError("label_id, arm, task_class and tier must be non-empty strings")
+            if isinstance(quality, bool) or not isinstance(quality, (int, float)) or not 0.0 <= quality <= 1.0:
+                raise ValueError(f"quality {quality!r} is not within [0, 1]")
+        except (ValueError, KeyError, TypeError) as exc:
+            self.invalid += 1
+            logger.debug("loci colony_router: invalid label skipped: %r", exc)
+            return 0
+        if label_id in self._seen:
+            self.duplicate += 1
+            return 0
+        self._seen.add(label_id)
+        cells.observe(arm, task_class, tier, float(quality), weight=self.weight)
+        self.applied += 1
+        return 1
 
 
 class LagrangeController:
@@ -888,6 +974,7 @@ class Decision:
     slice: str = "holdout"
     route_reason: str = ""
     model: Optional[str] = None
+    call_id: str = ""
 
     def to_row(self) -> dict:
         row = dict(self.__dict__)
@@ -924,6 +1011,7 @@ class ColonyRouter:
         audit: Optional[AuditLog] = None,
         breaker: Optional[QualityBreaker] = None,
         rollback_marker: Optional[str] = None,
+        labels: Optional[LabelFeed] = None,
     ) -> None:
         if canary_share not in ALLOWED_CANARY_SHARES:
             raise ValueError(f"canary_share must be one of {ALLOWED_CANARY_SHARES}, got {canary_share!r}")
@@ -966,6 +1054,9 @@ class ColonyRouter:
             "watchdog_errors": 0, "local_rejections": 0, "quality_labels": 0, "quality_label_invalid": 0,
             "quality_observed": 0, "quality_unlabelled": 0,
         }
+        self.labels = labels
+        if labels is not None:
+            labels.poll(self.cells, self.clock(), force=True)   # router state is in memory: replay at start
 
     # -- arms and safe set --
     def arm_set(self, now: float) -> ArmSet:
@@ -1093,7 +1184,7 @@ class ColonyRouter:
             control=control, control_reason=control_reason, task_class=req.task_class, tier=req.tier,
             n_arms=len(arm_set.arms), safe_arms=[a.arm_id for a in safe], excluded=excluded,
             incumbent_arm=incumbent.arm_id if incumbent else None, lam=self.lagrange.lam,
-            share_cap=share_state, flags=flags, slice=slice_name,
+            share_cap=share_state, flags=flags, slice=slice_name, call_id=req.call_id,
         )
         if not arm_set.arms or not safe:
             reason = "no_arms" if not arm_set.arms else "no_safe_arm"
@@ -1191,7 +1282,8 @@ class ColonyRouter:
         self._counters["acted"] += decision.acted
         self.recorder.record(decision.to_row())
         if req.call_id:
-            self._pending[req.call_id] = (decision.decision_id, decision.pre, req.caller, req.task_class, req.tier)
+            self._pending[req.call_id] = (decision.decision_id, decision.pre, req.caller, req.task_class, req.tier,
+                                          decision.session_hash)
             while len(self._pending) > RECORDER_MAX:
                 self._pending.popitem(last=False)
         return decision
@@ -1201,17 +1293,24 @@ class ColonyRouter:
         self, arm_id: str, ok: bool, *, call_id: str = "", caller: Optional[str] = None, status: Optional[int] = None,
         exc: Optional[BaseException] = None, latency_s: Optional[float] = None, now: Optional[float] = None,
         quality: Optional[float] = None, task_class: Optional[str] = None, tier: Optional[str] = None,
+        session_id: Optional[str] = None,
     ) -> dict:
         """Feed a finished call back into the channels and the cell posteriors, and record the post-action
         features. `caller`, `task_class` and `tier` default to what the matching decision recorded (else
         "anon", "unclassified", "-"). `quality` in [0, 1] is a label for the cell (arm, task class, tier);
-        None leaves the cell alone (counted in quality_unlabelled)."""
+        None leaves the cell alone (counted in quality_unlabelled). The row carries the session hash of the
+        decision, else of `session_id` (an outcome whose decision this process never saw), so the merge
+        labeller can credit the session's arms."""
         now = self.clock() if now is None else now
         pending = self._pending.pop(call_id, None) if call_id else None
         if caller is None:
             caller = pending[2] if pending else "anon"
         task_class = task_class or (pending[3] if pending else "unclassified")
         tier = tier or (pending[4] if pending else "-")
+        if pending:
+            shash = pending[5]
+        else:
+            shash = session_hash(session_id, self.salt) if session_id else ""
         transient = False
         if ok:
             self.board.observe_success(arm_id, now)
@@ -1229,7 +1328,7 @@ class ColonyRouter:
             "kind": "outcome", "ts": now, "decision_id": pending[0] if pending else None, "arm": arm_id,
             "ok": bool(ok), "transient_failure": transient, "status": status, "latency_s": latency_s,
             "pre": pending[1].get(arm_id) if pending else None, "post": self.board.values(arm_id, now),
-            "quality": quality, "task_class": task_class, "tier": tier,
+            "quality": quality, "task_class": task_class, "tier": tier, "session_hash": shash, "call_id": call_id,
         }
         self.recorder.record(row)
         return row
@@ -1240,8 +1339,15 @@ class ColonyRouter:
             self._pending.pop(call_id, None)
         self._counters["local_rejections"] += 1
 
+    def ingest_labels(self, now: Optional[float] = None) -> int:
+        """Apply merge labels appended since the last look (at most once per poll interval)."""
+        if self.labels is None:
+            return 0
+        return self.labels.poll(self.cells, self.clock() if now is None else now)
+
     def stats(self) -> dict:
         now = self.clock()
+        feed = self.labels
         return {
             **self._counters,
             "arms": len(self._arm_set.arms), "arms_excluded": len(self._arm_set.excluded),
@@ -1253,6 +1359,8 @@ class ColonyRouter:
             "audit_write_errors": self.audit.write_errors,
             "cells": len(self.cells), "cells_evicted": self.cells.evicted, "arms_evicted": self.board.evicted,
             "state_bytes": self.board.state_bytes(now) + self.cells.state_bytes(),
+            "labels_applied": feed.applied if feed else 0, "labels_duplicate": feed.duplicate if feed else 0,
+            "labels_invalid": feed.invalid if feed else 0, "labels_read_errors": feed.read_errors if feed else 0,
         }
 
 
@@ -1306,6 +1414,14 @@ def shadow_enabled() -> bool:
     return _truthy("LOCI_ROUTER_SHADOW")
 
 
+def _positive_env(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+    return value if math.isfinite(value) and value > 0 else default
+
+
 def _router_from_env() -> ColonyRouter:
     pause = os.environ.get("LOCI_ROUTER_PAUSE_FILE", "").strip()
     learn_dir = os.environ.get("LOCI_ROUTER_LEARN_DIR", "").strip()
@@ -1335,10 +1451,15 @@ def _router_from_env() -> ColonyRouter:
             logger.error("loci colony_router: snapshot rejected, canary stays off: %s", exc)
             rejected = 1
     audit = AuditLog(os.path.join(learn_dir, AUDIT_FILE) if learn_dir else None)
+    labels = None
+    if learn_dir:
+        labels = LabelFeed(os.path.join(learn_dir, LABELS_FILE),
+                           weight=_positive_env("LOCI_ROUTER_LABEL_WEIGHT", LABEL_WEIGHT),
+                           interval_s=_positive_env("LOCI_ROUTER_LABEL_POLL_S", LABEL_POLL_S))
     router = ColonyRouter(
         caps=caps, epsilon=epsilon, recorder=recorder, canary_share=share, snapshot=snapshot, audit=audit,
         pause_fn=(lambda: os.path.exists(pause)) if pause else (lambda: False),
-        rollback_marker=os.path.join(learn_dir, ROLLBACK_MARKER) if learn_dir else None,
+        rollback_marker=os.path.join(learn_dir, ROLLBACK_MARKER) if learn_dir else None, labels=labels,
     )
     router._counters["snapshot_rejected"] += rejected
     router._counters["invalid_canary_share"] += invalid
@@ -1436,7 +1557,9 @@ class LociColonyRouter(CustomLogger):
                     exc=exc, latency_s=latency, quality=quality,
                     task_class=str(metadata.get("task_class") or headers.get("x-loci-task-class") or "") or None,
                     tier=str(metadata.get("tier") or headers.get("x-loci-tier") or "") or None,
+                    session_id=str(metadata.get("session_id") or headers.get("x-loci-session") or "") or None,
                 )
+            router.ingest_labels()
             if self.watchdog is not None:
                 self.watchdog.maybe_tick()
             if router.recorder.path:
