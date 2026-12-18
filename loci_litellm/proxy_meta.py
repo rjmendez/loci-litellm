@@ -6,9 +6,13 @@ batches, files, bedrock, threads, assistants: `LITELLM_METADATA_ROUTES` and `met
 in litellm/proxy/litellm_pre_call_utils.py). The other field belongs to the caller.
 
 Trust (who the caller is, the governor's attestation, explicit labels) is read only from `trusted`: the one
-field whose `user_api_key_request_route` names that same field. LiteLLM writes that route itself, from the ASGI
-scope path (`auth_utils.get_request_route`), into the field it uses, overwriting whatever the body held. The
-request URL is never trusted for this: Starlette builds `proxy_server_request.url` from the caller's Host header
+field whose `user_api_key_request_route` names that same field. On the main routes LiteLLM writes that route
+itself into the field it uses (`add_litellm_data_to_request`), overwriting whatever the body held: it is
+`user_api_key_dict.request_route`, LiteLLM's normalised route (`normalize_request_route(get_request_route(...))`,
+path parameters collapsed, e.g. /v1/responses/{response_id}), not the raw scope path. It does NOT do so on a
+pass-through route (/anthropic/..., /bedrock/..., /openai/...): the pre-call hooks get the caller's raw body
+there, so any route in it is the caller's; pre-call identity comes from `user_api_key_dict` instead
+(`colony_router.pre_call_caller`). The request URL is never trusted for this: Starlette builds `proxy_server_request.url` from the caller's Host header
 (`Host: 127.0.0.1:4000/v1/messages?` makes a chat call's URL look like /v1/messages). No such field, or both
 fields claiming themselves (one is forged), gives an empty mapping: no identity, no attestation, no label.
 

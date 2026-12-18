@@ -604,6 +604,16 @@ def test_the_honest_messages_call_reads_litellm_metadata() -> None:
     ({"user_api_key_request_route": "/v1/messages"},
      {"user_api_key_request_route": "/v1/messages"}, "litellm_metadata"),              # LiteLLM's copy into metadata
     ({}, {}, ""),                                                                     # no LiteLLM route at all
+    # `key_for_route` is LiteLLM's substring match (`metadata_variable_name_for_route`), not a prefix match:
+    ({}, {"user_api_key_request_route": "/v1/responses"}, "litellm_metadata"),
+    ({}, {"user_api_key_request_route": "/v1/responses/{response_id}"}, "litellm_metadata"),
+    ({}, {"user_api_key_request_route": "/v1/batches"}, "litellm_metadata"),
+    ({}, {"user_api_key_request_route": "/v1/files"}, "litellm_metadata"),
+    ({}, {"user_api_key_request_route": "/bedrock/model/x/converse"}, "litellm_metadata"),
+    ({}, {"user_api_key_request_route": "/anthropic/v1/messages"}, "litellm_metadata"),
+    ({"user_api_key_request_route": "/v1/responses"}, {}, ""),                       # twin: names the other field
+    ({"user_api_key_request_route": "/anthropic/v1/messages"}, {}, ""),              # twin: names the other field
+    ({"user_api_key_request_route": "/v1/embeddings"}, {}, "metadata"),               # twin: no substring matches
 ])
 def test_the_trusted_holder_is_the_one_field_whose_litellm_route_names_it(metadata, litellm_metadata, expected):
     from loci_litellm import proxy_meta
@@ -680,3 +690,111 @@ async def test_an_outcome_with_a_forged_holder_claim_trusts_nothing(chat_holder_
         "litellm_metadata": {**MESSAGES_ROUTE, **verified("labeller", "g-fz"), "loci_quality": 0.25}}}
     await cb.async_log_success_event(kw, response("fine"), datetime.now(), datetime.now())
     assert cb.router.cells.posterior("arm-b", "unclassified", "-") == expected
+
+
+# --- review fixes 3: pre-call identity comes from LiteLLM's auth object -----------------------------------------
+# On a pass-through route LiteLLM hands the pre-call hooks the caller's raw body (pass_through_endpoints.py,
+# pinned a7ecea6c): no add_litellm_data_to_request, so no field of it was written by the proxy, and a forged
+# `litellm_metadata.user_api_key_request_route` would make that field look trusted. `user_api_key_dict` is set by
+# LiteLLM's auth and cannot be written by the body.
+
+PASS_THROUGH = "/anthropic/v1/messages"
+FORGED_VICTIM = {"user_api_key_request_route": "/v1/messages", "user_api_key_alias": "victim",
+                 "requester_ip_address": "8.8.8.8"}
+
+
+async def _pre_call_caller(monkeypatch, auth, data: dict, call_type: str) -> list:
+    monkeypatch.setenv("LOCI_ROUTER_SHADOW", "1")
+    seen: list = []
+    stay = NS(acted=False, model=None, decision_id="d0", slice="s")
+    hook = LociColonyRouter(router=NS(decide=lambda request: seen.append(request.caller) or stay))
+    await hook.async_pre_call_hook(auth, None, data, call_type)
+    return seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth, expected", [
+    (NS(request_route=PASS_THROUGH, key_alias="real-key", api_key="a" * 64), "key:real-key"),
+    (NS(request_route=PASS_THROUGH, key_alias=None, api_key="a" * 64), "keyhash:" + "a" * 12),
+    (NS(request_route=PASS_THROUGH, key_alias=None, api_key=None), "anon"),
+])
+async def test_a_pass_through_pre_call_caller_is_the_authenticated_key_not_the_forged_one(monkeypatch, auth,
+                                                                                          expected) -> None:
+    data = {"model": "arm-a", "messages": [{"role": "user", "content": "hi"}], "litellm_metadata": dict(FORGED_VICTIM)}
+    assert await _pre_call_caller(monkeypatch, auth, data, "pass_through_endpoint") == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type, expected", [("acompletion", "ip:10.0.0.5"), ("pass_through_endpoint", "anon")])
+async def test_the_peer_address_counts_on_a_main_route_and_not_on_a_pass_through(monkeypatch, call_type,
+                                                                                 expected) -> None:
+    # Main route (LiteLLM wrote the route and its peer into `metadata`): the address identifies the caller.
+    # The twin, the same body on a pass-through: nothing in the body is the proxy's, so no address counts.
+    data = {"model": "arm-a", "messages": [{"role": "user", "content": "hi"}],
+            "metadata": {**CHAT_ROUTE, "requester_ip_address": "10.0.0.5"}}
+    auth = NS(request_route="/chat/completions", key_alias=None, api_key=None)
+    assert await _pre_call_caller(monkeypatch, auth, data, call_type) == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key_alias, expected", [("real-key", "key:real-key"), (None, "keyhash:" + "a" * 12)])
+@pytest.mark.parametrize("call_type", ["acompletion", "pass_through_endpoint"])
+async def test_a_key_alias_written_into_the_body_never_names_the_pre_call_caller(monkeypatch, call_type, key_alias,
+                                                                                 expected) -> None:
+    # Whatever a body field says about the key (on a main route LiteLLM overwrites it; on a pass-through nothing
+    # does), the pre-call caller is the key LiteLLM's auth resolved.
+    data = {"model": "arm-a", "messages": [{"role": "user", "content": "hi"}],
+            "metadata": {**CHAT_ROUTE, "user_api_key_alias": "victim", "user_api_key_hash": "v" * 64}}
+    auth = NS(request_route="/chat/completions", key_alias=key_alias, api_key="a" * 64)
+    assert await _pre_call_caller(monkeypatch, auth, data, call_type) == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attested", [True, False])
+async def test_a_pass_through_pre_call_caller_is_the_governors_attested_client(monkeypatch, attested) -> None:
+    # The governor (earlier in the callback list) issued an id and attested the client; the caller's own ids were
+    # popped. Twin: an id the governor never issued attests nothing and the key identity stands.
+    monkeypatch.setattr(client_keys, "_ATTESTED", client_keys._ATTESTED.__class__())
+    if attested:
+        client_keys.attest("gid-live", "hermes")
+    data = {"model": "arm-a", "messages": [{"role": "user", "content": "hi"}],
+            "metadata": {"loci_governor_id": "gid-live", "loci_client": "hermes"}}
+    auth = NS(request_route=PASS_THROUGH, key_alias="real-key", api_key="a" * 64)
+    expected = "client:hermes" if attested else "key:real-key"
+    assert await _pre_call_caller(monkeypatch, auth, data, "pass_through_endpoint") == [expected]
+
+
+@pytest.mark.asyncio
+async def test_a_forged_pass_through_caller_does_not_reach_the_outcome_through_the_pending_decision() -> None:
+    # observe_result inherits the decision's caller when the outcome names none. Two pass-through failures whose
+    # bodies forge two different victims, from one authenticated key, are one source: no quorum (twin of
+    # test_transient_failures_from_two_real_sources_mark_the_arm_unhealthy).
+    clock = Clock()
+    cb = callback(clock)
+    auth = NS(request_route=PASS_THROUGH, key_alias="real-key", api_key="a" * 64)
+    for i, victim in enumerate(("victim-1", "victim-2", "victim-1")):
+        data = {"model": "arm-a", "litellm_call_id": f"pt{i}", "messages": [{"role": "user", "content": "q"}],
+                "litellm_metadata": {**FORGED_VICTIM, "user_api_key_alias": victim}}
+        await cb.async_pre_call_hook(auth, None, data, "pass_through_endpoint")
+        await cb.async_log_failure_event(failure_kwargs(f"pt{i}", meta={"user_api_key_request_route": PASS_THROUGH}),
+                                         None, datetime.now(), datetime.now())
+        clock.now += 10.0
+
+    assert excluded(cb.router) == {}
+
+
+@pytest.mark.asyncio
+async def test_two_authenticated_pass_through_keys_are_two_sources() -> None:
+    # The positive twin of the test above: the same failures from two real keys open the quorum.
+    clock = Clock()
+    cb = callback(clock)
+    for i, alias in enumerate(("key-1", "key-2", "key-1")):
+        auth = NS(request_route=PASS_THROUGH, key_alias=alias, api_key=str(i % 2) * 64)
+        data = {"model": "arm-a", "litellm_call_id": f"pt{i}", "messages": [{"role": "user", "content": "q"}],
+                "litellm_metadata": dict(FORGED_VICTIM)}
+        await cb.async_pre_call_hook(auth, None, data, "pass_through_endpoint")
+        await cb.async_log_failure_event(failure_kwargs(f"pt{i}", meta={"user_api_key_request_route": PASS_THROUGH}),
+                                         None, datetime.now(), datetime.now())
+        clock.now += 10.0
+
+    assert excluded(cb.router) == {"arm-a": "unhealthy"}

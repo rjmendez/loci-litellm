@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace as NS
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -741,3 +742,62 @@ def test_the_governor_writes_to_the_holder_the_route_names_not_one_the_caller_in
     assert data[holder]["loci_client"] == "anonymous"
     assert "loci_governor_id" not in data[other]
     assert client_keys.attested_client(data[other]) is None
+
+
+# --- review fixes 3: pass-through calls settle -----------------------------------------------------------------
+# On a pass-through route (/anthropic/v1/messages, /bedrock/..., /openai/v1/responses) LiteLLM builds the callback's
+# litellm_params itself (pass_through_endpoints.init_kwargs_for_pass_through_endpoint, pinned a7ecea6c): every
+# metadata key, the governor's id included, lands in `litellm_params.metadata`, while the route names
+# `litellm_metadata`, which is absent.
+
+def _settled_kwargs(route: str, field: str, governor_id: str) -> dict:
+    meta = {"user_api_key_request_route": route, "user_api_key_hash": "f" * 64, "loci_governor_id": governor_id}
+    return {"litellm_params": {field: meta,
+                               "proxy_server_request": {"url": "http://127.0.0.1:4000" + route, "method": "POST"}},
+            "call_type": "pass_through_endpoint" if route.startswith("/anthropic") else "acompletion",
+            "standard_logging_object": {"metadata": {}, "response_cost": 0.5}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route, call_type, field", [
+    ("/anthropic/v1/messages", "pass_through_endpoint", "metadata"),     # pass-through: id outside the route's field
+    ("/chat/completions", "acompletion", "metadata"),                     # the main-route twin: id in the holder
+])
+async def test_a_call_settles_its_cost_and_slot_whichever_field_litellm_put_the_id_in(
+        tmp_path: Path, route: str, call_type: str, field: str) -> None:
+    clock = FakeClock()
+    counter = SpendCounter(str(tmp_path / "counter.json"), clock=clock, tz=NY)
+    limiter = ConcurrencyLimiter(Limits(global_=3), wait_s=0.05)
+    cb = LociGovernor(make_governor(tmp_path, counter, caps(), cat=cat(), clock=clock, limiter=limiter))
+    data = body(PREMIUM, tokens=1000)
+    await cb.async_pre_call_hook(NS(request_route=route), None, data, call_type)
+    governor_id = data["metadata"]["loci_governor_id"]
+    assert (counter.reserved(governor_id) is not None, limiter.in_use("global")) == (True, 1)
+
+    await cb.async_log_success_event(_settled_kwargs(route, field, governor_id), None, None, None)
+
+    assert (counter.reserved(governor_id), limiter.in_use("global")) == (None, 0)
+    assert counter.snapshot(clock()).day_total == D("0.5")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["enforce", "observe"])      # observe takes no slot: only the reservation is held
+@pytest.mark.parametrize("held", [False, True])
+async def test_an_id_outside_the_routes_field_settles_only_when_the_governor_holds_it(tmp_path: Path, held: bool,
+                                                                                      mode: str) -> None:
+    # Negative: an id the governor does not hold (never issued, or already settled) books nothing and frees no slot.
+    # Twin: the live id on the same fixture settles.
+    clock = FakeClock()
+    counter = SpendCounter(str(tmp_path / "counter.json"), clock=clock, tz=NY)
+    limiter = ConcurrencyLimiter(Limits(global_=3), wait_s=0.05)
+    cb = LociGovernor(make_governor(tmp_path, counter, caps(), mode=mode, cat=cat(), clock=clock, limiter=limiter))
+    data = body(PREMIUM, tokens=1000)
+    await cb.async_pre_call_hook(NS(request_route="/anthropic/v1/messages"), None, data, "pass_through_endpoint")
+    governor_id = data["metadata"]["loci_governor_id"]
+
+    sent = governor_id if held else "0" * 32
+    await cb.async_log_success_event(_settled_kwargs("/anthropic/v1/messages", "metadata", sent), None, None, None)
+
+    # unheld: the 0.02 reservation is still in flight (in day_total) and its slot still taken
+    slot = 1 if mode == "enforce" and not held else 0
+    assert (counter.snapshot(clock()).day_total, limiter.in_use("global")) == (D("0.5") if held else D("0.02"), slot)

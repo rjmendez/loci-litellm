@@ -70,7 +70,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 from fractions import Fraction
@@ -325,6 +325,36 @@ def attested_name(metadata: Mapping) -> str:
     "anonymous"). Claimed names (`loci_client`, `caller`, `x-loci-client`) never count."""
     verified = attested_client(metadata)
     return str(verified)[:_CALLER_LEN] if verified and verified != _ANONYMOUS_CLIENT else ""
+
+
+PASS_THROUGH_CALL_TYPE = "pass_through_endpoint"
+_KEY_IDENTITY = ("user_api_key_alias", "user_api_key_hash")
+
+
+def pre_call_caller(user_api_key_dict: Any, data: Mapping, call_type: Any) -> str:
+    """The caller of a request at pre-call, for the decision (and so for an outcome that names no caller).
+
+    The key identity (alias, hash) comes only from `user_api_key_dict`, the object LiteLLM's auth builds, never
+    from the body: the hash is `api_key`, as LiteLLM logs it (`get_logged_api_key`). On a pass-through route
+    (`call_type` "pass_through_endpoint") LiteLLM hands the hooks the caller's raw body, with no
+    `add_litellm_data_to_request`, so no field of it is the proxy's and no address in it counts. On the other
+    routes the route's trusted field (`proxy_meta.trusted`) still gives the proxy's peer address. The governor's
+    attestation is read from its bookkeeping field: `Governor.process` (earlier in the callback list) pops every
+    caller-supplied `loci_governor_id`, and an id it never issued attests nothing."""
+    passthrough = str(call_type or "") == PASS_THROUGH_CALL_TYPE
+    view = {} if passthrough else {k: v for k, v in proxy_meta.trusted(data).items() if k not in _KEY_IDENTITY}
+    alias = getattr(user_api_key_dict, "key_alias", None)
+    key_hash = getattr(user_api_key_dict, "api_key", None)
+    if alias:
+        view["user_api_key_alias"] = alias
+    if key_hash:
+        view["user_api_key_hash"] = key_hash
+    governor_id = proxy_meta.holder(data).get("loci_governor_id")
+    if governor_id:
+        view["loci_governor_id"] = governor_id
+    else:
+        view.pop("loci_governor_id", None)
+    return caller_of(view)
 
 
 def _routable_address(value: Any) -> str:
@@ -1585,7 +1615,8 @@ class LociColonyRouter(CustomLogger):
         proxy_meta.pin(data, getattr(user_api_key_dict, "request_route", None))
         pinned = proxy_meta.holder(data).get("loci_explore_allowed") is False
         try:
-            decision = router.decide(request_from_data(data))
+            request = replace(request_from_data(data), caller=pre_call_caller(user_api_key_dict, data, call_type))
+            decision = router.decide(request)
             if not pinned and decision.acted and decision.model and decision.model != data.get("model"):
                 data["model"] = decision.model
                 key = proxy_meta.holder_key(data)      # not the provider's `metadata` on /v1/messages
