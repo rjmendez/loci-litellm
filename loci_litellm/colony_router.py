@@ -385,15 +385,22 @@ def _proxy_metadata(data: Mapping) -> dict:
 
 
 def _call_id(data: Mapping) -> str:
-    """LiteLLM's id for the call, the key that joins the outcome to its decision. The logging object's
-    `litellm_call_id` is set by the proxy; on a pass-through route it is the only place the id exists
-    (`pass_through_request` never writes it into the body, which is the caller's). Else the body's field, which
-    LiteLLM sets on the main routes."""
+    """LiteLLM's id for the call, the key that joins the outcome to its decision. Server-set only on a
+    pass-through route: there the logging object's `litellm_call_id` is the proxy's and the only place the id
+    exists (`pass_through_request` never writes it into the body, which is the caller's). On the main routes it
+    is the body's field, which is the client's `x-litellm-call-id` header when one is sent (LiteLLM a7ecea6c,
+    common_request_processing.py:293-296 and :2191), else a proxy uuid; so two callers can send the same id, and
+    `ColonyRouter._finish` keeps the first caller's pending decision under it."""
     logging_obj = data.get("litellm_logging_obj")
     server_id = getattr(logging_obj, "litellm_call_id", None) if logging_obj is not None else None
     if server_id:
         return str(server_id)
     return str(data.get("litellm_call_id") or "")
+
+
+def _principal(caller: str, attested: str) -> str:
+    """Who a pending decision belongs to: the governor-attested client, else the caller identity."""
+    return f"client:{attested}" if attested else caller
 
 
 def request_from_data(data: Mapping) -> RouteRequest:
@@ -1176,7 +1183,7 @@ class ColonyRouter:
             "snapshot_rejected": 0, "invalid_canary_share": 0, "watchdog_ticks": 0, "watchdog_no_data": 0,
             "watchdog_errors": 0, "local_rejections": 0, "client_aborts": 0, "quality_labels": 0,
             "quality_label_invalid": 0, "quality_label_untrusted": 0, "quality_label_on_failure": 0,
-            "quality_observed": 0, "quality_unlabelled": 0,
+            "quality_observed": 0, "quality_unlabelled": 0, "call_id_conflicts": 0,
         }
         self.labels = labels
         if labels is not None:
@@ -1407,6 +1414,12 @@ class ColonyRouter:
         self._counters["acted"] += decision.acted
         self.recorder.record(decision.to_row())
         if req.call_id:
+            held = self._pending.get(req.call_id)
+            if held is not None and _principal(held[2], held[6]) != _principal(req.caller, req.attested):
+                # The id is the caller's on the main routes (x-litellm-call-id): another caller's pending decision
+                # under it stays, and this decision is not joined to an outcome (its row is still recorded).
+                self._counters["call_id_conflicts"] += 1
+                return decision
             self._pending[req.call_id] = (decision.decision_id, decision.pre, req.caller, req.task_class, req.tier,
                                           decision.session_hash, req.attested)
             while len(self._pending) > RECORDER_MAX:

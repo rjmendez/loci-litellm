@@ -821,3 +821,44 @@ def test_caps_default_to_the_decided_envelope(monkeypatch: pytest.MonkeyPatch) -
     assert Caps.from_env().provider_limit_usd() == Decimal("18.00")
     monkeypatch.setenv("LOCI_ROUTER_DAILY_CAP_USD", "not-a-number")
     assert Caps.from_env().daily_hard_cap_usd == Decimal("50")
+
+
+# --- call ids: on the main routes the caller sets them (x-litellm-call-id) ---
+
+@pytest.mark.parametrize("second", [
+    dict(caller="key:bob", attested=""),           # another key
+    dict(caller="key:alice", attested="hermes"),   # the same key, attested as a client
+])
+def test_a_second_caller_reusing_a_pending_call_id_does_not_take_the_first_callers_decision(second) -> None:
+    router = make_router()
+    first = router.decide(req(call_id="dup", caller="key:alice", task_class="build", tier="t1"))
+    router.decide(req(call_id="dup", task_class="chat", tier="t2", **second))
+
+    row = router.observe_result("arm-b", True, call_id="dup")
+
+    assert (row["decision_id"], row["task_class"], row["tier"], router.stats().get("call_id_conflicts")) == (
+        first.decision_id, "build", "t1", 1)
+
+
+@pytest.mark.parametrize("caller, attested", [("key:alice", ""), ("anon", ""), ("key:bob", "hermes")])
+def test_the_same_caller_retrying_a_call_id_replaces_its_own_pending_decision(caller, attested) -> None:
+    router = make_router()
+    router.decide(req(call_id="dup", caller=caller, attested=attested, task_class="build", tier="t1"))
+    retry = router.decide(req(call_id="dup", caller=caller, attested=attested, task_class="chat", tier="t2"))
+
+    row = router.observe_result("arm-b", True, call_id="dup")
+
+    assert (row["decision_id"], row["task_class"], row["tier"], router.stats().get("call_id_conflicts")) == (
+        retry.decision_id, "chat", "t2", 0)
+
+
+def test_a_call_id_is_free_for_another_caller_once_its_outcome_is_recorded() -> None:
+    router = make_router()
+    router.decide(req(call_id="dup", caller="key:alice", task_class="build"))
+    router.observe_result("arm-b", True, call_id="dup")
+    second = router.decide(req(call_id="dup", caller="key:bob", task_class="chat"))
+
+    row = router.observe_result("arm-b", True, call_id="dup")
+
+    assert (row["decision_id"], row["task_class"], router.stats().get("call_id_conflicts")) == (
+        second.decision_id, "chat", 0)
