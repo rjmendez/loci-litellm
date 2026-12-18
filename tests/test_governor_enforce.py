@@ -671,3 +671,73 @@ async def test_on_litellm_metadata_routes_the_bookkeeping_goes_to_litellm_metada
               "standard_logging_object": {"response_cost": 0.5}}
     await cb.async_log_success_event(kwargs, None, None, None)
     assert store.settlements == [(lm["loci_governor_id"], D("0.5"), True)]
+
+
+class _GateLimiter:
+    """Stands in for the concurrency limiter: `acquire` does what the test says; releases are recorded."""
+
+    def __init__(self, outcome: str) -> None:
+        self.outcome = outcome
+        self.released: list = []
+
+    def would_wait(self, keys: list) -> bool:
+        return False
+
+    async def acquire(self, call_id: str, keys: list) -> None:
+        if self.outcome == "error":
+            raise RuntimeError("limiter state corrupt")
+        if self.outcome == "cancel":
+            raise asyncio.CancelledError()
+
+    def release(self, call_id: str) -> None:
+        self.released.append(call_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["error", "cancel", "ok"])
+async def test_a_call_the_concurrency_gate_refuses_is_no_longer_attested(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                          outcome: str) -> None:
+    from loci_litellm import client_keys
+    monkeypatch.setattr(client_keys, "_ATTESTED", client_keys._ATTESTED.__class__())
+    c = caps()
+    limiter = _GateLimiter(outcome)
+    g = make_governor(tmp_path, RecordingStore(), c, cat=cat(), env=trusted(c, clients=CLIENTS), limiter=limiter)
+    data = as_client(body(PREMIUM, tokens=1000), "svc_a", SECRET_A)
+
+    if outcome == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await g.admit(data)
+    else:
+        result = await g.admit(data)
+        assert (result.code if result is not None else None) == {"error": "budget_gate_error", "ok": None}[outcome]
+
+    call_id = data["metadata"]["loci_governor_id"]
+    expected = "svc_a" if outcome == "ok" else None
+    assert client_keys.attested_client(data["metadata"]) == expected
+    assert limiter.released == ([] if outcome == "ok" else [call_id])
+
+
+CHAT_URL = "http://127.0.0.1:4000/chat/completions"
+MESSAGES_URL = "http://127.0.0.1:4000/v1/messages"
+
+
+@pytest.mark.parametrize("url, holder", [(CHAT_URL, "metadata"), (MESSAGES_URL, "litellm_metadata")])
+def test_the_governor_writes_to_the_holder_the_route_names_not_one_the_caller_injected(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, url: str, holder: str) -> None:
+    from loci_litellm import client_keys
+    monkeypatch.setattr(client_keys, "_ATTESTED", client_keys._ATTESTED.__class__())
+    client_keys.attest("victim-id", "svc_a")
+    c = caps()
+    g = make_governor(tmp_path, RecordingStore(), c, cat=cat(), env=trusted(c, clients=CLIENTS))
+    data = as_client(body(PREMIUM, tokens=1000), "svc_b", "wrong")          # an unproven caller
+    data["proxy_server_request"]["url"] = url
+    data["metadata"] = {"loci_governor_id": "victim-id", "loci_client": "svc_a"}           # forged, both holders
+    data["litellm_metadata"] = {"loci_governor_id": "victim-id", "loci_client": "svc_a"}
+
+    assert g.process(data) is None
+
+    other = "litellm_metadata" if holder == "metadata" else "metadata"
+    assert client_keys.attested_client(data[holder]) == "anonymous"
+    assert data[holder]["loci_client"] == "anonymous"
+    assert "loci_governor_id" not in data[other]
+    assert client_keys.attested_client(data[other]) is None

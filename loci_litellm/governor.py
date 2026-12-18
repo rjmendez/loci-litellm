@@ -48,6 +48,7 @@ from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 from litellm.integrations.custom_logger import CustomLogger
+from loci_litellm import proxy_meta
 from loci_litellm.audit_chain import AuditChain, AuditUnavailable
 from loci_litellm.capability_gate import needs_tools
 from loci_litellm.client_keys import LEASE_HEADER, attest, forget, identify
@@ -975,19 +976,18 @@ def _metadata(data: dict) -> dict:
 def _bookkeeping(data: dict) -> dict:
     """Where the governor writes its per-call fields. On routes where the proxy keeps its own metadata in
     `litellm_metadata` (/v1/messages, /responses, batches, files: LiteLLM `LITELLM_METADATA_ROUTES`), `metadata`
-    is the provider's request field and only `litellm_metadata` reaches the callbacks as proxy metadata."""
-    holder = data.get("litellm_metadata")
-    return holder if isinstance(holder, dict) else _metadata(data)
+    is the provider's request field and only `litellm_metadata` reaches the callbacks as proxy metadata. The
+    route (not the presence of a field the caller may have injected) decides: see `proxy_meta`."""
+    if proxy_meta.holder_key(data) == "litellm_metadata":
+        if not isinstance(data.get("litellm_metadata"), dict):
+            data["litellm_metadata"] = {}
+        return data["litellm_metadata"]
+    return _metadata(data)
 
 
 def _bookkeeping_view(data: Any) -> Mapping:
-    if not isinstance(data, dict):
-        return {}
-    for key in ("litellm_metadata", "metadata"):
-        holder = data.get(key)
-        if isinstance(holder, dict) and holder.get("loci_governor_id"):
-            return holder
-    return {}
+    view = proxy_meta.holder(data)
+    return view if view.get("loci_governor_id") else {}
 
 
 def _headers(data: dict) -> dict:
@@ -1244,9 +1244,11 @@ class Governor:
                                      headers={"Retry-After": "5"})
         except asyncio.CancelledError:
             self.release(str(call_id))
+            forget(str(call_id))
             raise
         except Exception as exc:                          # G7 fails closed
             self.release(str(call_id))
+            forget(str(call_id))
             self._count("fail_closed_events")
             logger.warning("loci governor: concurrency gate error: %r", exc)
             return GovernorRejection(503, "budget_gate_error", "the concurrency gate failed", headers={"Retry-After": "30"})
@@ -1279,11 +1281,10 @@ def _message(decision: Decision) -> str:
 
 
 def _call_id_of(kwargs: Mapping[str, Any]) -> str:
-    for source in (kwargs.get("litellm_params"), (kwargs.get("standard_logging_object") or {})):
-        for key in ("litellm_metadata", "metadata"):
-            metadata = source.get(key) if isinstance(source, Mapping) else None
-            if isinstance(metadata, Mapping) and metadata.get("loci_governor_id"):
-                return str(metadata["loci_governor_id"])
+    slo = kwargs.get("standard_logging_object")
+    for metadata in (proxy_meta.holder(kwargs.get("litellm_params")), slo.get("metadata") if isinstance(slo, Mapping) else None):
+        if isinstance(metadata, Mapping) and metadata.get("loci_governor_id"):
+            return str(metadata["loci_governor_id"])
     return ""
 
 
