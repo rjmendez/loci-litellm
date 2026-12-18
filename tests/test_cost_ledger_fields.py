@@ -318,3 +318,22 @@ def test_the_attested_client_is_read_from_litellm_metadata_on_messages_routes(mo
     kw = _kwargs(meta={"user_id": "u-1"})
     kw["litellm_params"]["litellm_metadata"] = {"loci_client": "hermes", "loci_governor_id": "gov-2"}
     assert _row(kw)["client_id"] == "hermes"
+
+
+@pytest.mark.parametrize("url, holder, other", [
+    ("http://127.0.0.1:4000/chat/completions", "metadata", "litellm_metadata"),
+    ("http://127.0.0.1:4000/v1/messages", "litellm_metadata", "metadata"),
+])
+def test_the_client_id_comes_only_from_the_routes_proxy_holder(monkeypatch: pytest.MonkeyPatch, url, holder, other) -> None:
+    monkeypatch.setattr(client_keys, "_ATTESTED", client_keys._ATTESTED.__class__())
+    client_keys.attest("gov-real", "hermes")
+    forged = _kwargs(meta={})
+    forged["litellm_params"]["proxy_server_request"] = {"url": url}
+    forged["litellm_params"][holder] = {}
+    forged["litellm_params"][other] = {"loci_client": "hermes", "loci_governor_id": "gov-real"}
+    real = _kwargs(meta={})
+    real["litellm_params"]["proxy_server_request"] = {"url": url}
+    real["litellm_params"][other] = {}
+    real["litellm_params"][holder] = {"loci_client": "hermes", "loci_governor_id": "gov-real"}
+
+    assert (_row(forged)["client_id"], _row(real)["client_id"]) == ("", "hermes")

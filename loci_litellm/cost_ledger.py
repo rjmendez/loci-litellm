@@ -48,6 +48,7 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 
 from litellm.integrations.custom_logger import CustomLogger
+from loci_litellm import proxy_meta
 from loci_litellm.client_keys import attested_client
 from loci_litellm.backend_resolver import BackendResolver, ledger_path  # noqa: F401  (re-exported)
 from loci_litellm.fileutil import append_line, env_int
@@ -290,9 +291,8 @@ class LociCostLedger(CustomLogger):
         meta_params: Any = params.get("metadata")
         meta_params = meta_params if isinstance(meta_params, dict) else {}
         requester: Any = meta_slo.get("requester_metadata")
-        lit_meta: Any = params.get("litellm_metadata")
-        # the governor's fields: in litellm_metadata on /v1/messages, /responses, batches and files
-        meta_proxy: Any = lit_meta if isinstance(lit_meta, dict) and lit_meta.get("loci_governor_id") else meta_params
+        # the governor's fields: in the holder the route names (litellm_metadata on /v1/messages, /responses, ...)
+        meta_proxy: Any = proxy_meta.holder(params)
         api_base = str(slo.get("api_base") or params.get("api_base") or kwargs.get("api_base") or "")
         group = slo.get("model_group") or meta_params.get("model_group") or kwargs.get("model") or ""
         latency: Optional[float]

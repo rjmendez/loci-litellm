@@ -74,6 +74,7 @@ from fractions import Fraction
 from typing import Any, Callable, Mapping, Optional
 
 from litellm.integrations.custom_logger import CustomLogger
+from loci_litellm import proxy_meta
 from loci_litellm.capability_gate import needs_tools
 from loci_litellm.channels import ChannelBoard
 from loci_litellm.client_keys import attested_client
@@ -293,9 +294,14 @@ def caller_of(metadata: Mapping, headers: Optional[Mapping] = None) -> str:
     Claimed names (`caller`, `x-loci-client`) and the User-Agent are deliberately ignored: one source rotating
     them is still one source. `headers` is accepted for call-site symmetry and not read.
 
-    A loopback, link-local or unspecified peer is no identity: every local process (and a local tunnel such
-    as cloudflared) shares it. WARNING: with LiteLLM's `general_settings.use_x_forwarded_for: true`,
-    `requester_ip_address` is copied from the X-Forwarded-For header and becomes caller-controlled."""
+    `metadata` must be the proxy's own holder for the call (`proxy_meta.holder`), never a field the caller
+    could have injected.
+
+    A loopback, link-local or unspecified peer (also in IPv4-mapped IPv6 form) is no identity: every local
+    process (and a local tunnel such as cloudflared) shares it. A Docker bridge gateway (e.g. 172.17.0.1) or a
+    NAT/reverse-proxy address is likewise one identity shared by everything behind it: those callers count as
+    one. WARNING: with LiteLLM's `general_settings.use_x_forwarded_for: true`, `requester_ip_address` is copied
+    from the X-Forwarded-For header and becomes caller-controlled."""
     verified = attested_client(metadata)
     if verified and verified != _ANONYMOUS_CLIENT:
         return f"client:{verified}"[:_CALLER_LEN]
@@ -313,6 +319,11 @@ def _routable_address(value: Any) -> str:
         address = ipaddress.ip_address(str(value or "").strip())
     except ValueError:
         return ""
+    # Before Python 3.13 an IPv4-mapped address (::ffff:127.0.0.1, from a dual-stack listener) is not
+    # is_loopback; judge (and name) the peer by its IPv4 form on every interpreter.
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        address = mapped
     if address.is_loopback or address.is_link_local or address.is_unspecified:
         return ""
     return str(address)
@@ -350,7 +361,7 @@ def request_from_data(data: Mapping) -> RouteRequest:
         delegated_write=bool(metadata.get("delegated_write")) or delegation in ("rw", "write"),
         cached_prefix=_has_cache_control(data) or bool(metadata.get("cached_prefix")),
         first_turn=_first_turn(data),
-        caller=caller_of(metadata, headers),
+        caller=caller_of(proxy_meta.holder(data), headers),
         call_id=str(data.get("litellm_call_id") or ""),
     )
 
@@ -1420,7 +1431,7 @@ class LociColonyRouter(CustomLogger):
         if not shadow_enabled() or not isinstance(data, dict):
             return None
         router = self.router
-        pinned = _proxy_metadata(data).get("loci_explore_allowed") is False
+        pinned = proxy_meta.holder(data).get("loci_explore_allowed") is False
         try:
             decision = router.decide(request_from_data(data))
             if not pinned and decision.acted and decision.model and decision.model != data.get("model"):
@@ -1441,12 +1452,14 @@ class LociColonyRouter(CustomLogger):
         ids = {a.arm_id for a in arms}
         if info.get("id") in ids:
             return info["id"]
-        group = metadata.get("model_group") or kwargs.get("model")
+        group = metadata.get("model_group") or proxy_meta.holder(params).get("model_group") or kwargs.get("model")
         return next((a.arm_id for a in arms if a.group == group), None)
 
     @staticmethod
     def _call_context(kwargs: dict) -> tuple:
-        """(metadata, lower-cased headers) of a finished call, from litellm_params and the logging object."""
+        """(metadata, lower-cased headers, trusted) of a finished call. `metadata` merges every metadata field
+        (for task class and tier); `trusted` is only the proxy's own holder for the route, the one source of
+        identity and explicit labels."""
         params = kwargs.get("litellm_params") if isinstance(kwargs.get("litellm_params"), dict) else {}
         slo = kwargs.get("standard_logging_object") if isinstance(kwargs.get("standard_logging_object"), dict) else {}
         metadata: dict = {}
@@ -1459,7 +1472,8 @@ class LociColonyRouter(CustomLogger):
             if isinstance(holder, Mapping) and isinstance(holder.get("headers"), Mapping):
                 headers = {str(k).lower(): v for k, v in holder["headers"].items()}
                 break
-        return metadata, headers
+        trusted = proxy_meta.holder(params) if params else proxy_meta.holder(kwargs)
+        return metadata, headers, trusted
 
     async def _outcome(self, kwargs: dict, ok: bool, start_time: Any, end_time: Any, response_obj: Any = None) -> None:
         if not shadow_enabled():
@@ -1479,11 +1493,11 @@ class LociColonyRouter(CustomLogger):
                     latency = float((end_time - start_time).total_seconds())
                 except Exception:
                     latency = None
-                metadata, headers = self._call_context(kwargs)
-                caller = caller_of(metadata, headers)
-                label, malformed = explicit_quality(metadata)
+                metadata, headers, trusted = self._call_context(kwargs)
+                caller = caller_of(trusted, headers)
+                label, malformed = explicit_quality(trusted)
                 if label is not None or malformed:
-                    if not label_trusted(metadata):
+                    if not label_trusted(trusted):
                         router._counters["quality_label_untrusted"] += 1
                         label = None
                     elif not ok:

@@ -455,3 +455,75 @@ async def test_on_litellm_metadata_routes_the_decision_reads_litellm_metadata() 
         clock.now += 10.0
 
     assert excluded(cb.router) == {"arm-a": "unhealthy"}
+
+
+CHAT_URL = "http://127.0.0.1:4000/chat/completions"
+MESSAGES_URL = "http://127.0.0.1:4000/v1/messages"
+
+
+@pytest.mark.parametrize("address, expected", [
+    ("::ffff:127.0.0.1", "anon"),
+    ("::ffff:169.254.3.4", "anon"),
+    ("::ffff:0.0.0.0", "anon"),
+    ("::ffff:10.0.0.5", "ip:10.0.0.5"),      # unwrapped: the same peer as 10.0.0.5, on any interpreter
+    ("10.0.0.5", "ip:10.0.0.5"),
+])
+def test_an_ipv4_mapped_peer_is_judged_as_its_ipv4_address(address, expected) -> None:
+    assert caller_of({"requester_ip_address": address}) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url, expected", [(CHAT_URL, "unhealthy_never"), (MESSAGES_URL, "unhealthy")])
+async def test_a_caller_injected_litellm_metadata_counts_only_on_routes_that_use_it(url, expected) -> None:
+    # On a chat route the proxy's fields are in `metadata`; a `litellm_metadata` in the body is the caller's.
+    clock = Clock()
+    cb = callback(clock)
+    for i, ip in enumerate(("10.0.0.5", "10.0.0.6", "10.0.0.5")):
+        kw = {"litellm_call_id": f"i{i}", "exception": http(503), "litellm_params": {
+            "proxy_server_request": {"url": url, "headers": {}},
+            "metadata": {"model_group": "arm-a", "requester_ip_address": "127.0.0.1"},
+            "litellm_metadata": {"requester_ip_address": ip}}}
+        await cb.async_log_failure_event(kw, None, datetime.now(), datetime.now())
+        clock.now += 10.0
+
+    assert excluded(cb.router) == ({} if expected == "unhealthy_never" else {"arm-a": "unhealthy"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url, holder", [(CHAT_URL, "metadata"), (MESSAGES_URL, "litellm_metadata")])
+async def test_trust_fields_count_only_from_the_routes_proxy_holder(url, holder) -> None:
+    clock = Clock()
+    cb = callback(clock)
+    other = "litellm_metadata" if holder == "metadata" else "metadata"
+    trusted_meta = {**verified("labeller", "g-t1"), "loci_quality": 0.25}
+    kw = {"litellm_call_id": "t1", "litellm_params": {
+        "proxy_server_request": {"url": url, "headers": {}},
+        holder: {"model_group": "arm-b"}, other: dict(trusted_meta)}}
+    await cb.async_log_success_event(kw, response("fine"), datetime.now(), datetime.now())
+    good = {"litellm_call_id": "t2", "litellm_params": {
+        "proxy_server_request": {"url": url, "headers": {}},
+        holder: {"model_group": "arm-c", **trusted_meta}, other: {}}}
+    await cb.async_log_success_event(good, response("fine"), datetime.now(), datetime.now())
+
+    assert cb.router.cells.posterior("arm-b", "unclassified", "-") == (2.0, 1.0)     # label ignored: heuristic 1.0
+    assert cb.router.cells.posterior("arm-c", "unclassified", "-") == (1.25, 1.75)   # label from the right holder
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url, holder", [(CHAT_URL, "metadata"), (MESSAGES_URL, "litellm_metadata")])
+@pytest.mark.parametrize("split", ["label_outside_holder", "attestation_outside_holder"])
+async def test_a_label_and_its_attestation_must_both_be_in_the_proxy_holder(url, holder, split) -> None:
+    clock = Clock()
+    cb = callback(clock)
+    other = "litellm_metadata" if holder == "metadata" else "metadata"
+    attestation = verified("labeller", "g-s1")
+    inside, outside = ((attestation, {"loci_quality": 0.25}) if split == "label_outside_holder"
+                       else ({"loci_quality": 0.25}, attestation))
+    kw = {"litellm_call_id": "s1", "litellm_params": {
+        "proxy_server_request": {"url": url, "headers": {}},
+        holder: {"model_group": "arm-b", **inside}, other: dict(outside)}}
+
+    await cb.async_log_success_event(kw, response("fine"), datetime.now(), datetime.now())
+
+    assert cb.router.cells.posterior("arm-b", "unclassified", "-") == (2.0, 1.0)     # heuristic 1.0, no label
+    assert cb.router.stats()["quality_labels"] == 0
