@@ -1195,7 +1195,7 @@ class ColonyRouter:
             "snapshot_rejected": 0, "invalid_canary_share": 0, "watchdog_ticks": 0, "watchdog_no_data": 0,
             "watchdog_errors": 0, "local_rejections": 0, "client_aborts": 0, "quality_labels": 0,
             "quality_label_invalid": 0, "quality_label_untrusted": 0, "quality_label_on_failure": 0,
-            "quality_observed": 0, "quality_unlabelled": 0, "call_id_conflicts": 0,
+            "quality_observed": 0, "quality_unlabelled": 0, "call_id_conflicts": 0, "foreign_discards": 0,
         }
         self.labels = labels
         if labels is not None:
@@ -1502,10 +1502,12 @@ class ColonyRouter:
                 attested_client: Optional[str] = None) -> None:
         """Drop the pending decision of a call that says nothing about its arm (a local rejection, a client
         abort) and count it under `reason`. As in `observe_result`, a call of another principal than the
-        decision's leaves it pending."""
+        decision's leaves it pending and is also counted in `foreign_discards` (`reason` still counts it)."""
         pending = self._pending.get(call_id) if call_id else None
         if pending is not None and _owns(pending, caller, attested_client):
             self._pending.pop(call_id, None)
+        elif pending is not None:
+            self._counters["foreign_discards"] += 1
         self._counters[reason] += 1
 
     def ingest_labels(self, now: Optional[float] = None) -> int:
@@ -1715,11 +1717,13 @@ class LociColonyRouter(CustomLogger):
             metadata, headers, trusted = self._call_context(kwargs)
             caller = caller_of(trusted, headers)
             attested = attested_name(trusted) if trusted.get("loci_governor_id") else None
+            # No identity only when the proxy's field is missing (a pass-through route): on a main route "anon"
+            # (no key, a loopback peer, no attestation) is the caller pre-call recorded, and owns only its own.
+            who = caller if trusted else None
             if not ok and is_local_rejection(exc):
-                router.discard(call_id, caller=None if caller == "anon" else caller, attested_client=attested)
+                router.discard(call_id, caller=who, attested_client=attested)
             elif not ok and is_client_abort(exc):
-                router.discard(call_id, "client_aborts", caller=None if caller == "anon" else caller,
-                               attested_client=attested)
+                router.discard(call_id, "client_aborts", caller=who, attested_client=attested)
             elif arm_id is not None:
                 try:
                     latency = float((end_time - start_time).total_seconds())
@@ -1739,7 +1743,7 @@ class LociColonyRouter(CustomLogger):
                     router._counters["quality_labels"] += 1
                 quality = label if label is not None else outcome_quality(ok, response_obj, exc=exc)
                 router.observe_result(
-                    arm_id, ok, call_id=call_id, caller=None if caller == "anon" else caller,
+                    arm_id, ok, call_id=call_id, caller=who,
                     exc=exc, latency_s=latency, quality=quality,
                     task_class=str(metadata.get("task_class") or headers.get("x-loci-task-class") or "") or None,
                     tier=str(metadata.get("tier") or headers.get("x-loci-tier") or "") or None,

@@ -10,6 +10,7 @@ import random
 from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 import pytest
 
@@ -660,11 +661,12 @@ def test_the_outcome_attestation_reads_only_the_routes_proxy_holder(url, expecte
     assert [(r["call_id"], r["attested_client"]) for r in callback.router.recorder.rows()] == [("o-h2", expected)]
 
 
-@pytest.mark.parametrize("outcome_meta, expected", [
-    ({"loci_governor_id": "gov-anon-2"}, ("", "")),          # attested anonymous: final, nothing inherited
-    ({}, ("hermes", MERGED_HASH)),                           # no attestation on the outcome: the decision's
+@pytest.mark.parametrize("route, outcome_meta, expected", [
+    (CHAT_ROUTE, {"loci_governor_id": "gov-anon-2"}, ("", "")),   # attested anonymous: final, nothing inherited
+    (CHAT_ROUTE, {}, ("", "")),          # an anon main-route caller is a caller ("anon"), not the decision's client
+    ({}, {}, ("hermes", MERGED_HASH)),   # no proxy field at all (pass-through), so no identity: the decision's
 ])
-def test_an_outcome_attested_anonymous_does_not_inherit_the_decisions_attestation(outcome_meta, expected,
+def test_an_outcome_attested_anonymous_does_not_inherit_the_decisions_attestation(route, outcome_meta, expected,
                                                                                    monkeypatch) -> None:
     # The caller picks litellm_call_id (x-litellm-call-id): an anonymous call reusing an attested call's id
     # must not take that call's attestation or session.
@@ -674,7 +676,7 @@ def test_an_outcome_attested_anonymous_does_not_inherit_the_decisions_attestatio
     callback.router.decide(RouteRequest(requested="arm-a", session_id=MERGED_SESSION, task_class="build",
                                         call_id="shared-id", attested="hermes"))
     kwargs = {"litellm_call_id": "shared-id",
-              "litellm_params": {"metadata": {**CHAT_ROUTE, "model_group": "arm-a", **outcome_meta}}}
+              "litellm_params": {"metadata": {**route, "model_group": "arm-a", **outcome_meta}}}
     asyncio.run(callback.async_log_success_event(kwargs, _reply(), None, None))
     outcome = callback.router.recorder.rows()[-1]
     assert (outcome["kind"], outcome["attested_client"], outcome["session_hash"]) == ("outcome", *expected)
@@ -741,9 +743,10 @@ def test_an_in_place_shrink_with_the_same_first_line_is_a_replacement(tmp_path: 
 
 # --- review fixes 3: an outcome attested as another client does not take the decision's session -----------
 
-def _attested_outcome(callback, governor_id: str, session: str) -> dict:
+def _attested_outcome(callback, governor_id: str, session: str, route: Optional[dict] = None) -> dict:
     kwargs = {"litellm_call_id": "collide", "litellm_params": {"metadata": {
-        **CHAT_ROUTE, "model_group": "arm-a", "loci_governor_id": governor_id, "session_id": session}}}
+        **(CHAT_ROUTE if route is None else route), "model_group": "arm-a", "loci_governor_id": governor_id,
+        "session_id": session}}}
     asyncio.run(callback.async_log_success_event(kwargs, _reply(), None, None))
     row = callback.router.recorder.rows()[-1]
     return {k: row[k] for k in ("attested_client", "session_hash", "task_class", "tier", "decision_id")}
@@ -817,7 +820,9 @@ def test_a_pass_through_decision_carries_the_governors_attestation(monkeypatch, 
 
 # --- review fixes 3 (round 3): a consumed decision is gone ---------------------------------------------------
 
-@pytest.mark.parametrize("governor_id", ["gov-owner", ""])     # an attested outcome, and one with no attestation
+# An attested outcome, and one with no identity at all (no proxy field: a pass-through outcome). A main-route
+# outcome with no attestation is the caller "anon", not the decision's client (test_colony_router).
+@pytest.mark.parametrize("governor_id", ["gov-owner", ""])
 def test_a_second_outcome_for_the_same_call_does_not_inherit_the_decision_again(monkeypatch, governor_id) -> None:
     # A retry or fallback reports a second outcome under the same litellm_call_id. The first outcome takes the
     # decision (the twin); the decision is then consumed, so the second keeps only what it carries itself.
@@ -827,8 +832,9 @@ def test_a_second_outcome_for_the_same_call_does_not_inherit_the_decision_again(
     decision = callback.router.decide(RouteRequest(requested="arm-a", session_id=MERGED_SESSION, task_class="build",
                                                    tier="t2", call_id="collide", attested="hermes"))
 
-    first = _attested_outcome(callback, governor_id, "")
-    second = _attested_outcome(callback, governor_id, "")
+    route = None if governor_id else {}
+    first = _attested_outcome(callback, governor_id, "", route)
+    second = _attested_outcome(callback, governor_id, "", route)
 
     assert first == {"attested_client": "hermes", "session_hash": MERGED_HASH, "task_class": "build", "tier": "t2",
                      "decision_id": decision.decision_id}
