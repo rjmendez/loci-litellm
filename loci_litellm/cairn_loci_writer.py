@@ -107,7 +107,7 @@ def run(
     resolve: Optional[Callable[..., Any]] = None, grades: Optional[dict] = None, dry_run: bool = False,
     run_info: Optional[dict] = None,
 ) -> dict:
-    """Store the project's facts. `store(**kwargs)` returns the new Loci finding id; `resolve(finding_id=...,
+    """Store the project's facts. `store(**kwargs)` returns the new Loci finding id; `resolve(investigation_id=..., finding_id=...,
     resolution="superseded")` retires an old one. `grades` is {fact: {"tier": ..., "quality": 0..1,
     "receipt_ids": [...]}}."""
     manifest = _load_json(manifest_path, {})
@@ -149,7 +149,7 @@ def run(
                                 "source_fact_ids": fact["sources"], "idempotency_key": key, **info}},
         )
         if prior and resolve is not None:
-            resolve(finding_id=prior["finding_id"], resolution="superseded")
+            resolve(investigation_id=INVESTIGATION_ID, finding_id=prior["finding_id"], resolution="superseded")
             summary["superseded"].append(fact["id"])
         stored[fact["id"]] = {"key": key, "finding_id": finding_id}
         summary["stored"].append(fact["id"])

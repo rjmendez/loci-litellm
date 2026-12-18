@@ -92,7 +92,7 @@ def test_a_changed_description_stores_again_and_supersedes_the_old_finding(env):
     conn.close()
     summary = go(env, rec)
     assert summary["stored"] == ["f1"] and summary["superseded"] == ["f1"]
-    assert rec.resolved == [{"finding_id": "F1", "resolution": "superseded"}]
+    assert rec.resolved == [{"investigation_id": "cairn-trials", "finding_id": "F1", "resolution": "superseded"}]
     assert rec.calls[2]["text"] == "A2"
 
 
