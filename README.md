@@ -192,6 +192,41 @@ Notes:
   rather than a 500 on a proxy without a database.
 - Invented model names are deliberately not aliased to `embedding`, so an unknown model fails loudly.
 
+## Virtual keys (database)
+
+LiteLLM virtual keys (`/key/generate`, per-key model lists and budgets) need a database: without `DATABASE_URL`
+the proxy answers `DB not connected` and refuses non-master keys. Per-client caps in the Governor work either way;
+a virtual key adds a proxy-enforced model list and budget for a caller you hand a credential to (for example an
+orchestrator's workers), without giving it the master key.
+
+On a Windows host, `deploy/postgres_windows.ps1` sets the database up idempotently: a loopback-only PostgreSQL
+cluster run as a Windows service, a `litellm` role and database, and `DATABASE_URL` (host `localhost`, so
+`no-ip-literal` still passes) appended to the proxy's env file. Passwords go to files in a secrets directory with
+an owner/SYSTEM/Administrators ACL and are never printed.
+
+```
+.\deploy\postgres_windows.ps1 -PgHome <pgsql-dir> -DataDir <data-dir> `
+    -SecretsDir <secrets-dir> -EnvFile $env:LOCALAPPDATA\litellm\.env -Port 5433
+```
+
+The proxy also needs, in its virtualenv, the `prisma` and `psycopg`/`psycopg-binary` versions its LiteLLM checkout
+pins in `pyproject.toml`, and a generated client (`python -m prisma generate --schema litellm/proxy/schema.prisma`,
+run with the virtualenv's `Scripts` first on `PATH`). Three things a Windows supervisor has to do, found when
+this was first deployed:
+
+- **Put the virtualenv's `Scripts` first on `PATH`.** LiteLLM shells out to `prisma`; another interpreter's
+  `prisma` console script on `PATH` belongs to a different Prisma release and its generator refuses the schema.
+- **Run migrations as a separate job.** Run the proxy once with `--skip_server_startup` (it migrates, builds the
+  request-log indexes and exits) when the checkout's schema or migration set changes, and serve with
+  `DISABLE_SCHEMA_UPDATE=true`, so a restart never migrates inside the process that takes traffic.
+- **Start the proxy in its own process group** (`creationflags=CREATE_NEW_PROCESS_GROUP`). With a database, LiteLLM
+  watches its query-engine on Windows by polling `os.kill(pid, 0)`; on Windows signal 0 is `CTRL_C_EVENT`. Under a
+  console-less supervisor that Ctrl+C reached the proxy itself and uvicorn shut down cleanly (rc=0) seconds after
+  every start. A new process group ignores Ctrl+C, and `Popen.kill()` (TerminateProcess) still stops it.
+
+Once `DATABASE_URL` is set the proxy will not start without the database; removing that line from the env file
+returns it to master-key-only.
+
 ## Tests
 
 Run from this directory with `HOME` and `LOCI_CONFIG` pointing at an empty temporary location so the tests do not
@@ -254,8 +289,9 @@ Enforcement also covers:
 - **Per-client caps.** A caller names itself with `x-loci-client` and proves it with `x-loci-client-secret`; the envelope
   stores only the sha256 of each secret (`[clients.<name>] secret_sha256`, `cap_day`, `interactive`, `rw`). A wrong or
   missing secret is attributed to the `anonymous` bucket (its own cap, `anonymous_day`) and flagged `client_unknown`.
-  There is no LiteLLM database and no virtual key: in the proxy tree this was written against, a non-master key with no
-  database answers `No connected db.` (`user_api_key_auth.py`), so per-client caps live in the Governor.
+  The Governor's caps need no LiteLLM database: a non-master key with no database answers `No connected db.`
+  (`user_api_key_auth.py`), so per-client caps live here and work with or without one. A deployment that also
+  wants proxy-enforced per-key budgets adds a database; see "Virtual keys (database)".
 - **Prompt budget.** A cloud request over `prompt_tokens_max` (default 60,000) without a large-context lease has its
   injected retrieved context trimmed first, then is downgraded to the cheapest adequate arm, then is refused (413,
   `prompt_budget`). A lease is a token in `x-loci-lease` accepted by the `lease_validator` given to `Governor`; with none
