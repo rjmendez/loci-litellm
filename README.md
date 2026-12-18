@@ -153,6 +153,9 @@ Read once at import (restart to change) unless marked "per call". Defaults are t
 | `LOCI_ROUTER_SNAPSHOT` | unset | Path of the frozen incumbent snapshot (JSON with `caps`, `mapping`, `sha256`). A snapshot whose caps differ from the pinned envelope, or whose digest does not match, is rejected and the canary stays off. |
 | `LOCI_ROUTER_PAUSE_FILE` | unset | If this path exists, exploration is 0. |
 | `LOCI_ROUTER_EXCLUDE_PROVIDERS` | empty | Comma-separated extra LiteLLM provider prefixes that are never routing arms (seat-billed providers are always excluded). |
+| `LOCI_ROUTER_LABEL_WEIGHT` | `20` | Pseudo-counts one merge label (from `labels.jsonl` in `LOCI_ROUTER_LEARN_DIR`) adds to its cell, in one discount step. See "Merge labels". |
+| `LOCI_ROUTER_LABEL_POLL_S` | `30` | The outcome path reads newly appended merge labels at most this often (seconds). |
+| `LOCI_ROUTER_LABEL_REPOS` | unset | Comma-separated `owner/repo` list for `python -m loci_litellm.merge_labeller` when no `--repo` is given. |
 | `LOCI_LOCAL_HOSTS` | empty | Comma-separated hostnames counted as `local` in the ledger. Without it only loopback, private, link-local and `100.64.0.0/10` addresses and `localhost` are local; any other hostname counts as cloud. Per call. |
 | `LOCI_LOCAL_PROVIDERS` | empty | Comma-separated LiteLLM provider prefixes (for example `ollama,vllm`) whose deployments count as `local` in the ledger whatever their host name. Per call. |
 | `LOCI_LOCAL_SLO_SUCCESS`, `_P95_S`, `_MIN_CALLS` | `0.98`, `20`, `50` | Thresholds used by `cost_report`. |
@@ -300,6 +303,29 @@ to `audit.jsonl`.
 
 `ColonyRouter.stats()` counts every degraded condition (no arms, no safe arm, no session, no
 spend view, dropped rows, write errors).
+
+### Merge labels
+
+The router learns which arm is good in which role from pull requests that merged. A caller sends
+`x-loci-session: <owner/repo>@<branch>` (the branch its PR is opened from), its role as `x-loci-task-class`
+(`build`, `review`, `scan`, `chat`) and `x-loci-client`. Every decision and outcome row carries the salted
+`session_hash` (never the raw session), the `call_id` and the governor-verified `attested_client` ("" when none).
+
+`python -m loci_litellm.merge_labeller --repo owner/repo [--repo ...] [--dry-run] [--label-unmerged]` (offline, e.g.
+from a scheduled task) asks `gh pr list --state merged` for PRs merged since its per-repo high-water mark
+(`merge_labeller_state.json`), and writes ONE label with quality 1.0 per (session, task class, tier, arm) that had a
+successful call before the merge: credit by role, not per call. Only rows of a client the governor verified count
+(`attested_client` on the row): session and task class are caller claims, so an unverified or anonymous caller
+cannot earn labels by naming a branch that is about to merge. Rows without a session are never labelled. Closed
+unmerged PRs give nothing unless `--label-unmerged` (quality 0.0). Owner and repo are case-folded (send them lower
+case), the branch is not; a PR from a fork never matches. PRs merged before the oldest row still on disk
+(`shadow_rows.jsonl` and `.1`) are counted in `prs_before_oldest_row`, not labelled. Labels are appended to `labels.jsonl` with a
+deterministic `label_id`, so reruns append nothing twice; `--dry-run` writes nothing and prints what it would write.
+
+The router replays `labels.jsonl` into its cells when it starts (its state is in memory) and reads appended labels
+from the outcome path at most every `LOCI_ROUTER_LABEL_POLL_S`, each `label_id` once per process. A label adds
+`LOCI_ROUTER_LABEL_WEIGHT` (20) pseudo-counts in one discount step and counts once toward the 30-outcome proof, so a
+merge outweighs a single call's heuristic label without decaying the cell's other evidence or proving a cell alone.
 
 ## License
 
