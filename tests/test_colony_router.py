@@ -862,3 +862,69 @@ def test_a_call_id_is_free_for_another_caller_once_its_outcome_is_recorded() -> 
 
     assert (row["decision_id"], row["task_class"], router.stats().get("call_id_conflicts")) == (
         second.decision_id, "chat", 0)
+
+
+# --- review fixes (#10): outcomes and discards join only their own principal's pending decision ---
+
+@pytest.mark.parametrize("caller, attested, owns", [
+    ("key:victim", None, False),        # the victim's unattested outcome: not mallory's decision
+    ("key:victim", "", False),          # the victim attested anonymous
+    ("client:victim", "victim", False), # another attested client
+    ("client:mallory", "mallory", True),  # twin: the owner's own outcome joins
+    (None, None, True),                 # twin: an outcome with no identity inherits, as before
+])
+def test_an_outcome_takes_a_pending_decision_only_from_its_own_principal(caller, attested, owns) -> None:
+    router = make_router()
+    squat = router.decide(req(call_id="X", caller="client:mallory", attested="mallory", task_class="build", tier="t1"))
+
+    row = router.observe_result("arm-b", True, call_id="X", caller=caller, attested_client=attested)
+
+    expected = (squat.decision_id, "mallory", "build", "t1", 0) if owns else (None, attested or "", "unclassified", "-", 1)
+    assert (row["decision_id"], row["attested_client"], row["task_class"], row["tier"],
+            router.stats()["unmatched_outcomes"]) == expected
+    assert ("X" in router._pending) is (not owns)     # a foreign outcome leaves the owner's decision pending
+
+
+@pytest.mark.parametrize("caller, attested, drops", [
+    ("key:victim", None, False),
+    ("client:victim", "victim", False),
+    ("client:mallory", "mallory", True),   # twin: the owner's own rejection drops it
+    (None, None, True),                    # twin: a discard with no identity drops it, as before
+])
+def test_a_discard_drops_a_pending_decision_only_for_its_own_principal(caller, attested, drops) -> None:
+    router = make_router()
+    router.decide(req(call_id="X", caller="client:mallory", attested="mallory"))
+
+    router.discard("X", caller=caller, attested_client=attested)
+
+    assert (("X" in router._pending), router.stats()["local_rejections"]) == (not drops, 1)
+
+
+@pytest.mark.parametrize("first, retry", [
+    (dict(caller="anon", attested=""), dict(caller="client:hermes", attested="hermes")),   # anon -> attested
+    (dict(caller="client:hermes", attested="hermes"), dict(caller="anon", attested="")),   # attested -> anon
+])
+def test_an_attestation_flip_on_retry_is_another_principal_and_keeps_the_first_decision(first, retry) -> None:
+    router = make_router()
+    kept = router.decide(req(call_id="dup", task_class="build", **first))
+    router.decide(req(call_id="dup", task_class="chat", **retry))
+
+    row = router.observe_result("arm-b", True, call_id="dup")
+
+    assert (row["decision_id"], row["task_class"], router.stats()["call_id_conflicts"]) == (kept.decision_id, "build", 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias, kept", [("victim", True), ("mallory", False)])   # twin: the owner's own rejection
+async def test_a_local_rejection_hook_discards_only_its_own_callers_pending_decision(monkeypatch: pytest.MonkeyPatch,
+                                                                                     alias, kept) -> None:
+    monkeypatch.setenv("LOCI_ROUTER_SHADOW", "1")
+    callback = _callback([])
+    callback.router.decide(req(call_id="X", caller="key:mallory"))
+    from loci_litellm.governor import GovernorRejection
+    failure = {"litellm_call_id": "X", "exception": GovernorRejection(503, "stopped", "stop file present"), "litellm_params": {"metadata": {
+        "user_api_key_request_route": "/chat/completions", "user_api_key_alias": alias, "model_group": "arm-b"}}}
+
+    await callback.async_log_failure_event(failure, None, datetime.now(), datetime.now())
+
+    assert (("X" in callback.router._pending), callback.router.stats()["local_rejections"]) == (kept, 1)

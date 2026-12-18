@@ -403,6 +403,18 @@ def _principal(caller: str, attested: str) -> str:
     return f"client:{attested}" if attested else caller
 
 
+def _owns(pending: tuple, caller: Optional[str], attested: Optional[str]) -> bool:
+    """Whether a finished call (its `caller`, None when unidentified, and `attested` client, None when it
+    carries no attestation) is the principal of a `_pending` entry. A call with no identity at all is."""
+    if attested is not None and attested != pending[6]:
+        return False
+    if caller is not None:
+        principal: Optional[str] = _principal(caller, attested or "")
+    else:
+        principal = f"client:{attested}" if attested else None
+    return principal is None or principal == _principal(pending[2], pending[6])
+
+
 def request_from_data(data: Mapping) -> RouteRequest:
     """Describe a LiteLLM request body. Session id, task class and tier come from metadata or the
     `x-loci-session` / `x-loci-task-class` / `x-loci-tier` headers; a delegated read-write run is flagged by
@@ -1441,13 +1453,15 @@ class ColonyRouter:
         labeller can credit the session's arms. `attested_client` is the client the governor verified for the
         outcome's own call: None when the outcome carries no attestation (then the decision's attestation and
         session are inherited). An outcome attested otherwise ("" = nobody, or another client) than its decision
-        does not take that decision, which stays pending for its own call."""
+        does not take that decision, which stays pending for its own call; so does an outcome whose caller (or
+        attested client) is another principal than the decision's."""
         now = self.clock() if now is None else now
         # The caller picks litellm_call_id (x-litellm-call-id), so an outcome may name another call's decision.
-        # The decision is this outcome's only when the outcome carries no attestation of its own (None) or the
-        # same one; otherwise it is left for its own call and the outcome keeps its own session, role and tier.
+        # The decision is this outcome's only when the outcome is the decision's principal or carries no
+        # identity at all; otherwise it is left for its own call and the outcome keeps its own session, role
+        # and tier.
         pending = self._pending.get(call_id) if call_id else None
-        if pending is not None and attested_client is not None and attested_client != pending[6]:
+        if pending is not None and not _owns(pending, caller, attested_client):
             pending = None
         elif pending is not None:
             self._pending.pop(call_id, None)
@@ -1484,10 +1498,13 @@ class ColonyRouter:
         self.recorder.record(row)
         return row
 
-    def discard(self, call_id: str, reason: str = "local_rejections") -> None:
+    def discard(self, call_id: str, reason: str = "local_rejections", *, caller: Optional[str] = None,
+                attested_client: Optional[str] = None) -> None:
         """Drop the pending decision of a call that says nothing about its arm (a local rejection, a client
-        abort) and count it under `reason`."""
-        if call_id:
+        abort) and count it under `reason`. As in `observe_result`, a call of another principal than the
+        decision's leaves it pending."""
+        pending = self._pending.get(call_id) if call_id else None
+        if pending is not None and _owns(pending, caller, attested_client):
             self._pending.pop(call_id, None)
         self._counters[reason] += 1
 
@@ -1695,17 +1712,19 @@ class LociColonyRouter(CustomLogger):
             call_id = str(kwargs.get("litellm_call_id") or "")
             exc = kwargs.get("original_exception") or kwargs.get("exception")
             exc = exc if isinstance(exc, BaseException) else None
+            metadata, headers, trusted = self._call_context(kwargs)
+            caller = caller_of(trusted, headers)
+            attested = attested_name(trusted) if trusted.get("loci_governor_id") else None
             if not ok and is_local_rejection(exc):
-                router.discard(call_id)
+                router.discard(call_id, caller=None if caller == "anon" else caller, attested_client=attested)
             elif not ok and is_client_abort(exc):
-                router.discard(call_id, "client_aborts")
+                router.discard(call_id, "client_aborts", caller=None if caller == "anon" else caller,
+                               attested_client=attested)
             elif arm_id is not None:
                 try:
                     latency = float((end_time - start_time).total_seconds())
                 except Exception:
                     latency = None
-                metadata, headers, trusted = self._call_context(kwargs)
-                caller = caller_of(trusted, headers)
                 label, malformed = explicit_quality(trusted)
                 if label is not None or malformed:
                     if not label_trusted(trusted):
@@ -1725,7 +1744,7 @@ class LociColonyRouter(CustomLogger):
                     task_class=str(metadata.get("task_class") or headers.get("x-loci-task-class") or "") or None,
                     tier=str(metadata.get("tier") or headers.get("x-loci-tier") or "") or None,
                     session_id=str(metadata.get("session_id") or headers.get("x-loci-session") or "") or None,
-                    attested_client=attested_name(trusted) if trusted.get("loci_governor_id") else None,
+                    attested_client=attested,
                 )
             router.ingest_labels()
             if self.watchdog is not None:
