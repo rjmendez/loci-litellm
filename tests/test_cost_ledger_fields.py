@@ -47,7 +47,8 @@ def _kwargs(*, stream=True, completion_tokens=12, session=SESSION_RAW, tools=Tru
            "model_parameters": {"max_tokens": max_tokens} if max_tokens else {}}
     slo.update(slo_extra)
     optional = {"tools": [{"type": "function", "function": {"name": "f"}}]} if tools else {}
-    params_meta = {"loci_task_class": "chat",
+    # LiteLLM writes its route (the ASGI scope path) into the field it uses for the proxy's metadata
+    params_meta = {"user_api_key_request_route": "/chat/completions", "loci_task_class": "chat",
                    "loci_prefix_hash": "0123456789abcdef", "loci_grounding_status": "grounded"}
     params_meta.update(meta or {})
     return {"standard_logging_object": slo, "litellm_params": {"metadata": params_meta},
@@ -316,7 +317,9 @@ def test_the_attested_client_is_read_from_litellm_metadata_on_messages_routes(mo
     monkeypatch.setattr(client_keys, "_ATTESTED", client_keys._ATTESTED.__class__())
     client_keys.attest("gov-2", "hermes")
     kw = _kwargs(meta={"user_id": "u-1"})
-    kw["litellm_params"]["litellm_metadata"] = {"loci_client": "hermes", "loci_governor_id": "gov-2"}
+    del kw["litellm_params"]["metadata"]["user_api_key_request_route"]     # the provider's field on /v1/messages
+    kw["litellm_params"]["litellm_metadata"] = {"user_api_key_request_route": "/v1/messages",
+                                                "loci_client": "hermes", "loci_governor_id": "gov-2"}
     assert _row(kw)["client_id"] == "hermes"
 
 
@@ -327,13 +330,30 @@ def test_the_attested_client_is_read_from_litellm_metadata_on_messages_routes(mo
 def test_the_client_id_comes_only_from_the_routes_proxy_holder(monkeypatch: pytest.MonkeyPatch, url, holder, other) -> None:
     monkeypatch.setattr(client_keys, "_ATTESTED", client_keys._ATTESTED.__class__())
     client_keys.attest("gov-real", "hermes")
+    route = {"user_api_key_request_route": url.split(":4000", 1)[1]}
     forged = _kwargs(meta={})
     forged["litellm_params"]["proxy_server_request"] = {"url": url}
-    forged["litellm_params"][holder] = {}
+    forged["litellm_params"][holder] = dict(route)
     forged["litellm_params"][other] = {"loci_client": "hermes", "loci_governor_id": "gov-real"}
     real = _kwargs(meta={})
     real["litellm_params"]["proxy_server_request"] = {"url": url}
     real["litellm_params"][other] = {}
-    real["litellm_params"][holder] = {"loci_client": "hermes", "loci_governor_id": "gov-real"}
+    real["litellm_params"][holder] = {**route, "loci_client": "hermes", "loci_governor_id": "gov-real"}
 
     assert (_row(forged)["client_id"], _row(real)["client_id"]) == ("", "hermes")
+
+
+@pytest.mark.parametrize("chat_route, expected", [(True, ""), (False, "hermes")])
+def test_a_forged_holder_claim_gives_no_client_id(monkeypatch: pytest.MonkeyPatch, chat_route, expected) -> None:
+    # A chat call (LiteLLM's route in `metadata`) whose caller forged a /v1/messages route and an attestation into
+    # `litellm_metadata`, behind a Host-spoofed URL: both fields claim themselves, nothing is trusted. The twin is
+    # the honest /v1/messages call, where `metadata` is the provider's field.
+    monkeypatch.setattr(client_keys, "_ATTESTED", client_keys._ATTESTED.__class__())
+    client_keys.attest("gov-real", "hermes")
+    kw = _kwargs(meta={})
+    if not chat_route:
+        del kw["litellm_params"]["metadata"]["user_api_key_request_route"]
+    kw["litellm_params"]["proxy_server_request"] = {"url": "http://127.0.0.1:4000/v1/messages?/chat/completions"}
+    kw["litellm_params"]["litellm_metadata"] = {"user_api_key_request_route": "/v1/messages",
+                                                "loci_client": "hermes", "loci_governor_id": "gov-real"}
+    assert _row(kw)["client_id"] == expected
