@@ -1,0 +1,116 @@
+"""Minimal MCP client for a Loci server (streamable HTTP, JSON-RPC), so a script can call Loci tools.
+
+It speaks the protocol directly with httpx (already a dependency): `initialize`, `notifications/initialized`,
+then `tools/call`. A reply may be plain JSON or one SSE `data:` event. A tool's text result is JSON; a result
+with `error`, a JSON-RPC error or an HTTP failure raises `LociError`, so a caller never mistakes a failed write
+for a stored finding. Local servers only: pass the URL explicitly (default http://127.0.0.1:8000/mcp).
+
+    client = LociMcp("http://127.0.0.1:8000/mcp")
+    client.start("cairn-trials", "Cairn trial facts", "context")
+    finding_id = client.store(investigation_id="cairn-trials", finding_type="inferred", text=..., source=...)
+    client.resolve(investigation_id="cairn-trials", finding_id=finding_id, resolution="superseded")
+"""
+from __future__ import annotations
+
+import json
+from typing import Any, Optional
+
+import httpx
+
+PROTOCOL = "2025-03-26"
+TIMEOUT_S = 60.0
+_STORE_FIELDS = frozenset({
+    "investigation_id", "finding_type", "text", "source", "confidence", "tags", "derived_from",
+    "numeric_confidence", "authored_by", "evidence_provenance_tier", "metadata", "tier", "resolution"})
+
+__all__ = ["LociError", "LociMcp"]
+
+
+class LociError(RuntimeError):
+    """A Loci call failed; nothing is known to be stored."""
+
+
+def _payload(response: httpx.Response) -> dict:
+    text = response.text
+    if "text/event-stream" in response.headers.get("content-type", ""):
+        events = [line[5:].strip() for line in text.splitlines() if line.startswith("data:")]
+        text = events[-1] if events else ""
+    try:
+        body = json.loads(text)
+    except ValueError as exc:
+        raise LociError(f"Loci answered something that is not JSON: {text[:200]!r}") from exc
+    if not isinstance(body, dict):
+        raise LociError(f"Loci answered a non-object: {text[:200]!r}")
+    return body
+
+
+class LociMcp:
+    def __init__(self, url: str = "http://127.0.0.1:8000/mcp", *, client: Optional[httpx.Client] = None) -> None:
+        self.url = url
+        self._client = client or httpx.Client(timeout=TIMEOUT_S)
+        self._session: Optional[str] = None
+        self._id = 0
+
+    def _post(self, body: dict) -> httpx.Response:
+        headers = {"content-type": "application/json", "accept": "application/json, text/event-stream"}
+        if self._session:
+            headers["mcp-session-id"] = self._session
+        try:
+            response = self._client.post(self.url, json=body, headers=headers)
+        except httpx.HTTPError as exc:
+            raise LociError(f"Loci unreachable at {self.url}: {exc!r}") from exc
+        if response.status_code >= 400:
+            raise LociError(f"Loci answered HTTP {response.status_code}: {response.text[:200]!r}")
+        return response
+
+    def _rpc(self, method: str, params: dict) -> dict:
+        self._id += 1
+        response = self._post({"jsonrpc": "2.0", "id": self._id, "method": method, "params": params})
+        if method == "initialize":
+            self._session = response.headers.get("mcp-session-id") or self._session
+        body = _payload(response)
+        if "error" in body:
+            raise LociError(f"Loci {method} failed: {body['error']}")
+        return body.get("result") or {}
+
+    def _ensure(self) -> None:
+        if self._session is not None or getattr(self, "_initialised", False):
+            return
+        self._rpc("initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
+                                 "clientInfo": {"name": "loci-litellm-cairn", "version": "1"}})
+        self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self._initialised = True
+
+    def call(self, tool: str, **arguments: Any) -> dict:
+        self._ensure()
+        result = self._rpc("tools/call", {"name": tool, "arguments": arguments})
+        text = "".join(part.get("text", "") for part in result.get("content", []) if isinstance(part, dict))
+        if result.get("isError"):
+            raise LociError(f"Loci {tool} failed: {text[:300]}")
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
+            raise LociError(f"Loci {tool} returned non-JSON text: {text[:200]!r}") from exc
+        if not isinstance(data, dict):
+            raise LociError(f"Loci {tool} returned a non-object: {text[:200]!r}")
+        if data.get("error"):
+            raise LociError(f"Loci {tool} failed: {data['error']}")
+        return data
+
+    def start(self, investigation_id: str, title: str, context: str = "") -> dict:
+        return self.call("investigation_start", investigation_id=investigation_id, title=title, context=context)
+
+    def store(self, **kwargs: Any) -> str:
+        """investigation_store; returns the new finding id. Unknown arguments are refused, not dropped."""
+        unknown = set(kwargs) - _STORE_FIELDS
+        if unknown:
+            raise LociError(f"investigation_store has no argument(s) {sorted(unknown)}")
+        data = self.call("investigation_store", **{k: v for k, v in kwargs.items() if v is not None})
+        if not data.get("stored") or not data.get("finding_id"):
+            raise LociError(f"investigation_store did not confirm the write: {json.dumps(data)[:200]}")
+        return str(data["finding_id"])
+
+    def resolve(self, **kwargs: Any) -> None:
+        data = self.call("finding_resolve", **kwargs)
+        if not data.get("resolved"):
+            raise LociError(f"finding_resolve did not confirm: {json.dumps(data)[:200]}")

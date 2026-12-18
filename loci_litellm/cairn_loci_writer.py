@@ -280,11 +280,24 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--project", required=True)
     parser.add_argument("--manifest", required=True, help='{"project": ..., "shareable": true}')
     parser.add_argument("--ledger", required=True)
-    parser.add_argument("--dry-run", action="store_true", help="plan only; the only mode this CLI has (no transport bound)")
+    parser.add_argument("--grades", help='grades json: {"fact": {"tier": ..., "quality": 0..1, "receipt_ids": [...]}}')
+    parser.add_argument("--run-info", help='json object added to every fact\'s metadata (worker image, models, ...)')
+    parser.add_argument("--loci-url", help="Loci MCP URL to write to (a local server, e.g. http://127.0.0.1:8000/mcp)")
+    parser.add_argument("--dry-run", action="store_true", help="plan only; no Loci call, no ledger write")
     args = parser.parse_args(argv)
-    if not args.dry_run:
-        parser.error("the CLI only plans (--dry-run); bind a store callable and call run() to write")
-    print(json.dumps(run(args.db, args.project, args.manifest, args.ledger, store=lambda **_: None, dry_run=True), indent=1))
+    if not args.dry_run and not args.loci_url:
+        parser.error("give --loci-url to write, or --dry-run to plan")
+    grades = _load_json(args.grades, {}) if args.grades else {}
+    run_info = json.loads(args.run_info) if args.run_info else None
+    if args.dry_run:
+        store, resolve = (lambda **_: None), None
+    else:
+        from loci_litellm.loci_mcp_transport import LociMcp
+        client = LociMcp(args.loci_url)
+        client.start(INVESTIGATION_ID, "Cairn trial facts", "Facts from Cairn runs, stored model_asserted; grades are separate findings.")
+        store, resolve = client.store, client.resolve
+    print(json.dumps(run(args.db, args.project, args.manifest, args.ledger, store, resolve=resolve, grades=grades,
+                         dry_run=args.dry_run, run_info=run_info), indent=1))
     return 0
 
 

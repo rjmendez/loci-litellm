@@ -292,9 +292,34 @@ def test_a_cycle_in_cairn_facts_is_an_error(env):
         go(env, Recorder())
 
 
-def test_the_cli_only_plans_and_prints_the_plan(env, capsys):
+def test_the_cli_plans_with_dry_run_and_refuses_to_run_without_a_target(env, capsys):
     tmp, db, manifest, ledger = env
     assert w.main(["--db", db, "--project", "p", "--manifest", manifest, "--ledger", ledger, "--dry-run"]) == 0
     assert json.loads(capsys.readouterr().out)["stored"] == ["f1", "f2"]
     with pytest.raises(SystemExit):
         w.main(["--db", db, "--project", "p", "--manifest", manifest, "--ledger", ledger])
+
+
+def test_the_cli_writes_through_the_bound_loci_client_and_passes_grades_and_run_info(env, monkeypatch, capsys):
+    tmp, db, manifest, ledger = env
+    rec = Recorder()
+    started = []
+
+    class FakeLoci:
+        def __init__(self, url):
+            assert url == "http://127.0.0.1:8000/mcp"
+            self.store, self.resolve = rec.store, rec.resolve
+
+        def start(self, *args):
+            started.append(args[0])
+
+    import loci_litellm.loci_mcp_transport as transport
+    monkeypatch.setattr(transport, "LociMcp", FakeLoci)
+    (tmp / "grades.json").write_text(json.dumps({"f1": {"tier": "human_authored", "quality": 0.5}}))
+    assert w.main(["--db", db, "--project", "p", "--manifest", manifest, "--ledger", ledger,
+                   "--loci-url", "http://127.0.0.1:8000/mcp", "--grades", str(tmp / "grades.json"),
+                   "--run-info", '{"worker_image": "cairn-worker-slim:0.3"}']) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert started == ["cairn-trials"] and summary["stored"] == ["f1", "f2"] and summary["grades_stored"] == ["f1"]
+    assert rec.calls[0]["metadata"]["cairn"]["worker_image"] == "cairn-worker-slim:0.3"
+    assert rec.calls[2]["numeric_confidence"] == 0.5
