@@ -370,6 +370,18 @@ def _proxy_metadata(data: Mapping) -> dict:
     return merged
 
 
+def _call_id(data: Mapping) -> str:
+    """LiteLLM's id for the call, the key that joins the outcome to its decision. The logging object's
+    `litellm_call_id` is set by the proxy; on a pass-through route it is the only place the id exists
+    (`pass_through_request` never writes it into the body, which is the caller's). Else the body's field, which
+    LiteLLM sets on the main routes."""
+    logging_obj = data.get("litellm_logging_obj")
+    server_id = getattr(logging_obj, "litellm_call_id", None) if logging_obj is not None else None
+    if server_id:
+        return str(server_id)
+    return str(data.get("litellm_call_id") or "")
+
+
 def request_from_data(data: Mapping) -> RouteRequest:
     """Describe a LiteLLM request body. Session id, task class and tier come from metadata or the
     `x-loci-session` / `x-loci-task-class` / `x-loci-tier` headers; a delegated read-write run is flagged by
@@ -392,7 +404,7 @@ def request_from_data(data: Mapping) -> RouteRequest:
         cached_prefix=_has_cache_control(data) or bool(metadata.get("cached_prefix")),
         first_turn=_first_turn(data),
         caller=caller_of(proxy_meta.trusted(data), headers),
-        call_id=str(data.get("litellm_call_id") or ""),
+        call_id=_call_id(data),
     )
 
 

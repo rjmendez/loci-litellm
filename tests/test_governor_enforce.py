@@ -801,3 +801,33 @@ async def test_an_id_outside_the_routes_field_settles_only_when_the_governor_hol
     # unheld: the 0.02 reservation is still in flight (in day_total) and its slot still taken
     slot = 1 if mode == "enforce" and not held else 0
     assert (counter.snapshot(clock()).day_total, limiter.in_use("global")) == (D("0.5") if held else D("0.02"), slot)
+
+
+# --- review fixes 4: a held slot alone proves the id is live ----------------------------------------------------
+
+class _ReservedLookupDown(RecordingStore):
+    """The spend store with its reservation lookup failing (an unreadable counter); everything else recorded."""
+
+    def reserved(self, call_id: str) -> None:
+        raise OSError("counter unreadable")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["enforce", "observe"])
+async def test_a_held_slot_settles_the_call_when_the_reservation_lookup_fails(tmp_path: Path, mode: str) -> None:
+    # Enforce: the limiter holds the call's slot, so the id outside the route's field is the governor's own and the
+    # call settles. Twin, observe (no slot taken): nothing proves the id, so nothing settles and the lookup error
+    # is counted.
+    store = _ReservedLookupDown()
+    limiter = ConcurrencyLimiter(Limits(global_=3), wait_s=0.05)
+    g = make_governor(tmp_path, store, caps(), mode=mode, cat=cat(), limiter=limiter)
+    cb = LociGovernor(g)
+    data = body(PREMIUM, tokens=1000)
+    await cb.async_pre_call_hook(NS(request_route="/anthropic/v1/messages"), None, data, "pass_through_endpoint")
+    governor_id = data["metadata"]["loci_governor_id"]
+
+    await cb.async_log_success_event(_settled_kwargs("/anthropic/v1/messages", "metadata", governor_id), None, None, None)
+
+    settled = [(governor_id, D("0.5"), True)] if mode == "enforce" else []
+    assert (store.settlements, limiter.in_use("global"), g.stats().get("settle_errors", 0)) == (
+        settled, 0, 0 if mode == "enforce" else 1)
