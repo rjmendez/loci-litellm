@@ -779,16 +779,40 @@ def test_a_colliding_outcome_leaves_the_decision_to_its_own_client(monkeypatch) 
         "decision_id": decision.decision_id}
 
 
+async def _pre_call_attested(monkeypatch, auth, data: dict, call_type: str = "acompletion") -> list:
+    """The `attested` of the request the router hook decides on (LiteLLM's route pinned first, as in the proxy)."""
+    monkeypatch.setenv("LOCI_ROUTER_SHADOW", "1")
+    seen: list = []
+    stay = type("D", (), {"acted": False, "model": None, "decision_id": "d0", "slice": "s"})()
+    router = type("R", (), {"decide": lambda self, request: seen.append(request.attested) or stay})()
+    await LociColonyRouter(router=router).async_pre_call_hook(auth, None, data, call_type)
+    return seen
+
+
 @pytest.mark.parametrize("chat_route, expected", [(True, ""), (False, "hermes")])
-def test_a_forged_holder_claim_behind_a_spoofed_url_is_not_attested(chat_route, expected) -> None:
+def test_a_forged_holder_claim_behind_a_spoofed_url_is_not_attested(monkeypatch, chat_route, expected) -> None:
     # A chat call (LiteLLM's route in `metadata`) with a Host-spoofed URL and a caller field that claims
-    # /v1/messages and carries an attested id: both fields claim themselves, nothing is attested. The twin is
+    # /v1/messages and carries an attested id. The hook pins LiteLLM's route (user_api_key_dict.request_route),
+    # which strips the forged claim, so the governor's field is `metadata` and nothing is attested. The twin is
     # the honest /v1/messages call (no route in the provider's `metadata`).
     client_keys.attest("gov-sp", "hermes")
     data = {"model": "arm-a", "proxy_server_request": {"url": "http://127.0.0.1:4000/v1/messages?/chat/completions"},
             "metadata": {**(CHAT_ROUTE if chat_route else {}), "session_id": MERGED_SESSION},
             "litellm_metadata": {**MESSAGES_ROUTE, "loci_governor_id": "gov-sp"}}
-    assert cr.request_from_data(data).attested == expected
+    auth = type("A", (), {"request_route": "/chat/completions" if chat_route else "/v1/messages",
+                          "key_alias": None, "api_key": None})()
+    assert asyncio.run(_pre_call_attested(monkeypatch, auth, data)) == [expected]
+
+
+@pytest.mark.parametrize("governor_id, expected", [("gov-pt", "hermes"), ("never-issued", "")])
+def test_a_pass_through_decision_carries_the_governors_attestation(monkeypatch, governor_id, expected) -> None:
+    # Pass-through: the raw body has no LiteLLM route, so no field is trusted; the governor wrote its id into its
+    # bookkeeping field (`metadata`). The decision is attested from there, as pre_call_caller is. Twin: an id the
+    # governor never issued attests nobody.
+    client_keys.attest("gov-pt", "hermes")
+    data = {"model": "arm-a", "metadata": {"loci_governor_id": governor_id, "loci_client": "hermes"}}
+    auth = type("A", (), {"request_route": "/anthropic/v1/messages", "key_alias": None, "api_key": None})()
+    assert asyncio.run(_pre_call_attested(monkeypatch, auth, data, "pass_through_endpoint")) == [expected]
 
 
 # --- review fixes 3 (round 3): a consumed decision is gone ---------------------------------------------------

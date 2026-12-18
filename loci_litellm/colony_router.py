@@ -419,7 +419,9 @@ def request_from_data(data: Mapping) -> RouteRequest:
         first_turn=_first_turn(data),
         caller=caller_of(proxy_meta.trusted(data), headers),
         call_id=_call_id(data),
-        attested=attested_name(proxy_meta.trusted(data)),
+        # The governor's own bookkeeping field, as pre_call_caller reads it: Governor.process pops every
+        # caller-supplied id, and the hooks pin LiteLLM's route first, so a forged claim cannot move this field.
+        attested=attested_name(proxy_meta.holder(data)),
     )
 
 
