@@ -12,8 +12,10 @@ What it does per request (in memory, well under 3 ms without the Thompson shadow
     `model_info.seat_billed: true` and entries with `model_info.loci_router_arm: false` are never arms;
     extend the provider list with LOCI_ROUTER_EXCLUDE_PROVIDERS (comma separated).
   - Builds the safe set: drops arms in an open failure quorum, arms of a provider whose spend today has
-    reached the per-provider share cap (default 45% of the daily cap), and arms without tool support for
-    a request that carries tools.
+    reached the per-provider share cap (default 45% of the daily cap), arms without tool support for
+    a request that carries tools, and arms whose `litellm_params.tags` carry a tag the request excludes
+    (`!tag`, e.g. the capability gate's, read from the field LiteLLM's tag filter reads). An exclusion that
+    would leave no safe arm is not applied (counted in `tag_excluded_all`).
   - Epsilon-greedy over the posterior-mean argmax. The logged propensity of the chosen arm is exact:
     P(a) = (1 - eps) * 1[a = a*] + eps / |S|. Epsilon is 0 when the governor level is >= 1, the PAUSE file
     exists, the resource scalar is < 0.35, or the request carries tools, a cached prefix, a delegated
@@ -32,9 +34,9 @@ Outcomes (success and failure callbacks) feed two learning signals, still shadow
     (`caller_of`: `client:<name>` for a client the governor verified, else `key:<alias>`, else
     `ip:<requester_ip_address>`, else `keyhash:<hash12>`, else "anon"; claimed names and the User-Agent are
     ignored). An outcome without one falls back to the identity recorded at decision time. Refusals raised by
-    this proxy's own hooks (governor, caller policy) and client aborts (cancelled task, ClientDisconnect, 499)
-    are not provider evidence: counted in `local_rejections` / `client_aborts`, they touch neither the
-    channels nor the cells.
+    this proxy's own hooks (governor, caller policy), client aborts (cancelled task, ClientDisconnect, 499) and
+    LiteLLM's tag rejection (no deployment the request's tags allow) are not provider evidence: counted in
+    `local_rejections` / `client_aborts` / `tag_rejections`, they touch neither the channels nor the cells.
   - Quality: every other finished call is labelled for its cell (arm, task class, tier; taken from the decision,
     else the call metadata) with `outcome_quality` (failure 0 incl. 401/403/404; 400/413/422 unlabelled;
     empty answer (reasoning text alone included) or a tool call with non-JSON arguments 0;
@@ -78,7 +80,7 @@ from typing import Any, Callable, Mapping, Optional
 
 from litellm.integrations.custom_logger import CustomLogger
 from loci_litellm import proxy_meta
-from loci_litellm.capability_gate import needs_tools
+from loci_litellm.capability_gate import needs_tools, request_tags
 from loci_litellm.channels import ChannelBoard
 from loci_litellm.client_keys import attested_client
 from loci_litellm.fileutil import append_line, env_int
@@ -165,6 +167,7 @@ class Arm:
     provider: str
     unit_cost: Decimal = Decimal(0)  # input + output price per token; 0 when unknown or local
     supports_tools: bool = True
+    tags: tuple = ()  # the deployment's `litellm_params.tags`, which LiteLLM's tag filter matches
 
 
 @dataclass(frozen=True)
@@ -228,7 +231,9 @@ def enumerate_arms(model_list: Any, exclude_providers: Optional[frozenset] = Non
         base = str(info.get("id") or name)
         seen[base] = seen.get(base, 0) + 1
         arm_id = base if seen[base] == 1 else f"{base}#{seen[base]}"
-        arms.append(Arm(arm_id, name, provider, _price(info), info.get("supports_function_calling") is not False))
+        tags = params.get("tags")
+        tags = tuple(t for t in tags if isinstance(t, str)) if isinstance(tags, (list, tuple)) else ()
+        arms.append(Arm(arm_id, name, provider, _price(info), info.get("supports_function_calling") is not False, tags))
     return ArmSet(tuple(arms), tuple(excluded))
 
 
@@ -259,6 +264,14 @@ class RouteRequest:
     caller: str = "anon"
     call_id: str = ""
     attested: str = ""     # the client the governor verified for this call; "" when none (or anonymous)
+    exclude_tags: tuple = ()  # `!tag` request tags (e.g. the capability gate's): arms carrying one are not safe
+
+
+def exclusion_tags(tags: Any) -> tuple:
+    """The tags a request excludes: each `!tag` with something after the `!`, as LiteLLM's tag filter reads them
+    (tag_based_routing._split_tags). Positive and `&` tags are LiteLLM's to apply; the router does not model them."""
+    found = (t[1:] for t in tags or () if isinstance(t, str) and t.startswith("!") and len(t) > 1)
+    return tuple(dict.fromkeys(found))
 
 
 def _headers(data: Mapping) -> Mapping:
@@ -441,6 +454,8 @@ def request_from_data(data: Mapping) -> RouteRequest:
         # The governor's own bookkeeping field, as pre_call_caller reads it: Governor.process pops every
         # caller-supplied id, and the hooks pin LiteLLM's route first, so a forged claim cannot move this field.
         attested=attested_name(proxy_meta.holder(data)),
+        # the field LiteLLM's tag filter reads, where the capability gate writes (litellm_metadata on /v1/messages)
+        exclude_tags=exclusion_tags(request_tags(dict(data))),
     )
 
 
@@ -483,6 +498,20 @@ def _status_of(exc: Optional[BaseException], status: Optional[int]) -> Optional[
 
 _ARM_FAULT_4XX = frozenset({401, 403, 404, 408, 429})   # key revoked, no access, model gone, timeout, rate limit
 _ABORT_NAMES = frozenset({"ClientDisconnect", "ClientDisconnected"})
+
+
+try:
+    from litellm.types.router import RouterErrors as _RouterErrors
+
+    TAG_REJECTION = str(_RouterErrors.no_deployments_with_tag_routing.value)
+except Exception:  # an older LiteLLM without the enum member: its message text
+    TAG_REJECTION = "Not allowed to access model due to tags configuration"
+
+
+def is_tag_rejection(exc: Optional[BaseException]) -> bool:
+    """LiteLLM's router found no deployment the request's tags allow (tag_based_routing raises it before any
+    deployment is called): the request excluded the arm, the arm did not fail."""
+    return exc is not None and TAG_REJECTION in str(exc)
 
 
 def is_client_abort(exc: Optional[BaseException], status: Optional[int] = None) -> bool:
@@ -1196,6 +1225,7 @@ class ColonyRouter:
             "watchdog_errors": 0, "local_rejections": 0, "client_aborts": 0, "quality_labels": 0,
             "quality_label_invalid": 0, "quality_label_untrusted": 0, "quality_label_on_failure": 0,
             "quality_observed": 0, "quality_unlabelled": 0, "call_id_conflicts": 0, "foreign_discards": 0,
+            "tag_excluded_all": 0, "tag_rejections": 0,
         }
         self.labels = labels
         if labels is not None:
@@ -1242,6 +1272,17 @@ class ColonyRouter:
                 excluded[arm.arm_id] = "no_tool_support"
             else:
                 safe.append(arm)
+        if req.exclude_tags:
+            barred = [a for a in safe if set(a.tags).intersection(req.exclude_tags)]
+            if barred and len(barred) == len(safe):
+                # LiteLLM decides what happens to such a request; the shadow keeps its pick rather than none.
+                self._counters["tag_excluded_all"] += 1
+                logger.info("loci colony_router: request tags %s exclude every safe arm; exclusion not applied",
+                            ",".join("!" + t for t in req.exclude_tags))
+            else:
+                for arm in barred:
+                    safe.remove(arm)
+                    excluded[arm.arm_id] = "tag_excluded"
         if incumbent_any is not None and not self.breaker.downgrade_allowed(cell_key(req), now):
             for arm in [a for a in safe if a.unit_cost < incumbent_any.unit_cost]:
                 safe.remove(arm)
@@ -1724,6 +1765,8 @@ class LociColonyRouter(CustomLogger):
                 router.discard(call_id, caller=who, attested_client=attested)
             elif not ok and is_client_abort(exc):
                 router.discard(call_id, "client_aborts", caller=who, attested_client=attested)
+            elif not ok and is_tag_rejection(exc):
+                router.discard(call_id, "tag_rejections", caller=who, attested_client=attested)
             elif arm_id is not None:
                 try:
                     latency = float((end_time - start_time).total_seconds())
