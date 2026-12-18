@@ -5,8 +5,10 @@ A caller that works on a pull request sends `x-loci-session: <owner/repo>@<branc
 shadow row (raw session ids are never written). This labeller asks GitHub which PRs merged since the last run
 (`gh pr list --state merged`, per-repo high-water mark), hashes each PR's `<repo>@<headRefName>` the same way,
 and finds the outcome rows of that session (an outcome row without a session hash takes the one of its
-decision row). For every (session, task class, tier, arm) with at least one successful call made before the
-merge it emits ONE label with quality 1.0: credit by role, not per call, so an arm used 40 times as a builder
+decision row). Only rows of a client the proxy's governor verified (`attested_client` on the outcome row; the router
+copies the decision's attestation onto it) count: session and task class are caller claims, and an unverified caller must not be able to
+earn labels for a branch that is about to merge. For every (session, task class, tier, arm) with at least one
+successful attested call made before the merge it emits ONE label with quality 1.0: credit by role, not per call, so an arm used 40 times as a builder
 gets one label, the same as an arm used once. Rows without a session are never labelled. A PR closed without
 merging gives no label unless `--label-unmerged`, which labels its roles 0.0.
 
@@ -18,6 +20,10 @@ was lost, appends nothing it already wrote. The router replays that file at star
     python -m loci_litellm.merge_labeller --repo rjmendez/loci --repo rjmendez/loci-litellm [--dry-run]
 
 Repos also come from LOCI_ROUTER_LABEL_REPOS (comma separated); the learn dir from LOCI_ROUTER_LEARN_DIR.
+Owner and repo are case-folded (callers send them lower case); the branch is not. A PR from a fork has a head
+branch in another repo, so `<repo>@<headRefName>` names a session no caller of this repo used: it never matches.
+Only shadow_rows.jsonl and its one rotation (.1) exist; a PR merged before the oldest row read is counted in
+`prs_before_oldest_row` (its rows may have rotated away), not labelled.
 """
 from __future__ import annotations
 
@@ -96,6 +102,9 @@ def role_usage(paths: Iterable[str], stats: dict) -> dict:
     outcomes: list = []
     for row in _rows(paths, stats):
         stats["rows_read"] += 1
+        if isinstance(row.get("ts"), (int, float)):
+            oldest = stats.get("rows_oldest_ts")
+            stats["rows_oldest_ts"] = row["ts"] if oldest is None else min(oldest, row["ts"])
         kind = row.get("kind")
         if kind == "decision":
             if row.get("decision_id"):
@@ -110,6 +119,9 @@ def role_usage(paths: Iterable[str], stats: dict) -> dict:
         shash = row.get("session_hash") or decision.get("session_hash") or ""
         if not shash:
             stats["rows_without_session"] += 1
+            continue
+        if not row.get("attested_client"):   # the router copies the decision's onto the outcome
+            stats["rows_unattested"] += 1
             continue
         arm = row.get("arm")
         if not isinstance(arm, str) or not arm:
@@ -131,7 +143,7 @@ def labels_for_pr(repo: str, pr: dict, usage: dict, *, source: str, salt: str) -
     branch = pr.get("headRefName")
     if not branch:
         return []
-    shash = session_hash(f"{repo}@{branch}", salt)
+    shash = session_hash(f"{repo.lower()}@{branch}", salt)
     ended_iso = pr.get("mergedAt") if source == "merged" else pr.get("closedAt")
     ended = _epoch(ended_iso)
     commit = pr.get("mergeCommit") if isinstance(pr.get("mergeCommit"), dict) else {}
@@ -142,7 +154,7 @@ def labels_for_pr(repo: str, pr: dict, usage: dict, *, source: str, salt: str) -
             continue
         out.append({
             "label_id": label_id(source, repo, pr.get("number"), shash, task_class, tier, arm),
-            "kind": "merge_label", "source": source, "repo": repo, "pr": pr.get("number"), "branch": branch,
+            "kind": "merge_label", "source": source, "repo": repo.lower(), "pr": pr.get("number"), "branch": branch,
             "ended_at": ended_iso, "merge_commit": commit.get("oid") if source == "merged" else None,
             "session_hash": shash, "task_class": task_class, "tier": tier, "arm": arm,
             "quality": 1.0 if source == "merged" else 0.0, "calls": len(before),
@@ -187,11 +199,12 @@ def run(
     rows = rows or [os.path.join(learn_dir, ROWS_FILE + ".1"), os.path.join(learn_dir, ROWS_FILE)]
     labels_path = labels_path or os.path.join(learn_dir, LABELS_FILE)
     state_path = state_path or os.path.join(learn_dir, STATE_FILE)
-    stats = {"rows_read": 0, "rows_invalid": 0, "rows_without_session": 0}
+    stats = {"rows_read": 0, "rows_invalid": 0, "rows_without_session": 0, "rows_unattested": 0,
+             "rows_oldest_ts": None}
     usage = role_usage(rows, stats)
     existing = _existing_ids(labels_path)
     state = _load_state(state_path)
-    summary: dict = {"dry_run": dry_run, "repos": list(repos), "prs_merged": 0, "prs_closed_unmerged": 0,
+    summary: dict = {"dry_run": dry_run, "repos": list(repos), "prs_merged": 0, "prs_closed_unmerged": 0, "prs_before_oldest_row": 0,
                      "sessions_with_rows": len(usage), "labels_new": 0, "labels_existing": 0, "labels": [],
                      "errors": {}, **stats}
     sources = [("merged", "mergedAt")] + ([("closed", "closedAt")] if label_unmerged else [])
@@ -208,6 +221,9 @@ def run(
                     if mark is not None and ended <= mark:
                         continue
                     summary["prs_merged" if source == "merged" else "prs_closed_unmerged"] += 1
+                    if stats["rows_oldest_ts"] is None or ended < stats["rows_oldest_ts"]:
+                        summary["prs_before_oldest_row"] += 1
+                        continue
                     if newest is None or ended > (_epoch(newest) or 0):
                         newest = pr.get(field)
                     for item in labels_for_pr(repo, pr, usage, source=source, salt=salt):

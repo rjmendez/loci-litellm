@@ -257,6 +257,7 @@ class RouteRequest:
     first_turn: bool = True
     caller: str = "anon"
     call_id: str = ""
+    attested: str = ""     # the client the governor verified for this call; "" when none (or anonymous)
 
 
 def _headers(data: Mapping) -> Mapping:
@@ -313,6 +314,13 @@ def caller_of(metadata: Mapping, headers: Optional[Mapping] = None) -> str:
     return f"ip:{address}" if address else "anon"
 
 
+def attested_name(metadata: Mapping) -> str:
+    """The governor-verified client of a call, or "" (no attestation, an id the governor never issued, or
+    "anonymous"). Claimed names (`loci_client`, `caller`, `x-loci-client`) never count."""
+    verified = attested_client(metadata)
+    return str(verified)[:_CALLER_LEN] if verified and verified != _ANONYMOUS_CLIENT else ""
+
+
 def _routable_address(value: Any) -> str:
     """The address as text when it names one remote peer; "" for loopback, link-local, unspecified or junk."""
     try:
@@ -358,6 +366,7 @@ def request_from_data(data: Mapping) -> RouteRequest:
         first_turn=_first_turn(data),
         caller=caller_of(metadata, headers),
         call_id=str(data.get("litellm_call_id") or ""),
+        attested=attested_name(metadata),
     )
 
 
@@ -534,8 +543,8 @@ class LabelFeed:
     append-only file to a CellStore, each label_id at most once per process. `poll(force=True)` replays the
     whole file (router start); afterwards `poll()` reads only bytes appended since the last read, and only
     when `interval_s` has passed, so the outcome path pays one clock comparison per call. A half-written last
-    line is left for the next read. A file that shrank (replaced) is re-read from the start; the seen ids keep
-    that exactly-once."""
+    line is left for the next read. A replaced file (another inode, another first line, or shorter than what was
+    read) is re-read from the start (counted in `replaced`); the seen ids keep that exactly-once."""
 
     def __init__(self, path: str, weight: float = LABEL_WEIGHT, interval_s: float = LABEL_POLL_S) -> None:
         self.path = path
@@ -545,6 +554,9 @@ class LabelFeed:
         self.duplicate = 0
         self.invalid = 0
         self.read_errors = 0
+        self.replaced = 0
+        self._identity: Optional[tuple] = None
+        self._head = b""
         self._offset = 0
         self._seen: set = set()
         self._last: Optional[float] = None
@@ -554,21 +566,22 @@ class LabelFeed:
             return 0
         self._last = now
         try:
-            size = os.path.getsize(self.path)
-        except FileNotFoundError:
-            return 0
-        except OSError as exc:
-            self.read_errors += 1
-            logger.warning("loci colony_router: could not stat the labels file: %r", exc)
-            return 0
-        if size < self._offset:
-            self._offset = 0
-        if size == self._offset:
-            return 0
-        try:
+            st = os.stat(self.path)
             with open(self.path, "rb") as handle:
+                head = handle.readline(4096)
+                size = st.st_size
+                identity = (st.st_dev, st.st_ino)
+                # a replaced file: another inode, a different first line, or shorter than what was read
+                if self._offset and (identity != self._identity or head != self._head or size < self._offset):
+                    self.replaced += 1
+                    self._offset = 0
+                self._identity = identity
+                if size == self._offset:
+                    return 0
                 handle.seek(self._offset)
                 chunk = handle.read(size - self._offset)
+        except FileNotFoundError:
+            return 0
         except OSError as exc:
             self.read_errors += 1
             logger.warning("loci colony_router: could not read the labels file: %r", exc)
@@ -576,6 +589,8 @@ class LabelFeed:
         end = chunk.rfind(b"\n")
         if end < 0:
             return 0
+        if self._offset == 0:
+            self._head = head
         self._offset += end + 1
         applied = 0
         for raw in chunk[:end].split(b"\n"):
@@ -1027,6 +1042,7 @@ class Decision:
     route_reason: str = ""
     model: Optional[str] = None
     call_id: str = ""
+    attested_client: str = ""
 
     def to_row(self) -> dict:
         row = dict(self.__dict__)
@@ -1238,6 +1254,7 @@ class ColonyRouter:
             n_arms=len(arm_set.arms), safe_arms=[a.arm_id for a in safe], excluded=excluded,
             incumbent_arm=incumbent.arm_id if incumbent else None, lam=self.lagrange.lam,
             share_cap=share_state, flags=flags, slice=slice_name, call_id=req.call_id,
+            attested_client=req.attested,
         )
         if not arm_set.arms or not safe:
             reason = "no_arms" if not arm_set.arms else "no_safe_arm"
@@ -1336,7 +1353,7 @@ class ColonyRouter:
         self.recorder.record(decision.to_row())
         if req.call_id:
             self._pending[req.call_id] = (decision.decision_id, decision.pre, req.caller, req.task_class, req.tier,
-                                          decision.session_hash)
+                                          decision.session_hash, req.attested)
             while len(self._pending) > RECORDER_MAX:
                 self._pending.popitem(last=False)
         return decision
@@ -1346,7 +1363,7 @@ class ColonyRouter:
         self, arm_id: str, ok: bool, *, call_id: str = "", caller: Optional[str] = None, status: Optional[int] = None,
         exc: Optional[BaseException] = None, latency_s: Optional[float] = None, now: Optional[float] = None,
         quality: Optional[float] = None, task_class: Optional[str] = None, tier: Optional[str] = None,
-        session_id: Optional[str] = None,
+        session_id: Optional[str] = None, attested_client: Optional[str] = None,
     ) -> dict:
         """Feed a finished call back into the channels and the cell posteriors, and record the post-action
         features. `caller`, `task_class` and `tier` default to what the matching decision recorded (else
@@ -1364,6 +1381,8 @@ class ColonyRouter:
             shash = pending[5]
         else:
             shash = session_hash(session_id, self.salt) if session_id else ""
+        if not attested_client:
+            attested_client = pending[6] if pending else ""
         transient = False
         if ok:
             self.board.observe_success(arm_id, now)
@@ -1382,6 +1401,7 @@ class ColonyRouter:
             "ok": bool(ok), "transient_failure": transient, "status": status, "latency_s": latency_s,
             "pre": pending[1].get(arm_id) if pending else None, "post": self.board.values(arm_id, now),
             "quality": quality, "task_class": task_class, "tier": tier, "session_hash": shash, "call_id": call_id,
+            "attested_client": attested_client,
         }
         self.recorder.record(row)
         return row
@@ -1621,6 +1641,7 @@ class LociColonyRouter(CustomLogger):
                     task_class=str(metadata.get("task_class") or headers.get("x-loci-task-class") or "") or None,
                     tier=str(metadata.get("tier") or headers.get("x-loci-tier") or "") or None,
                     session_id=str(metadata.get("session_id") or headers.get("x-loci-session") or "") or None,
+                    attested_client=attested_name(metadata) or None,
                 )
             router.ingest_labels()
             if self.watchdog is not None:

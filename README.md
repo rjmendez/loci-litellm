@@ -309,13 +309,17 @@ spend view, dropped rows, write errors).
 The router learns which arm is good in which role from pull requests that merged. A caller sends
 `x-loci-session: <owner/repo>@<branch>` (the branch its PR is opened from), its role as `x-loci-task-class`
 (`build`, `review`, `scan`, `chat`) and `x-loci-client`. Every decision and outcome row carries the salted
-`session_hash` (never the raw session) and the `call_id`.
+`session_hash` (never the raw session), the `call_id` and the governor-verified `attested_client` ("" when none).
 
 `python -m loci_litellm.merge_labeller --repo owner/repo [--repo ...] [--dry-run] [--label-unmerged]` (offline, e.g.
 from a scheduled task) asks `gh pr list --state merged` for PRs merged since its per-repo high-water mark
 (`merge_labeller_state.json`), and writes ONE label with quality 1.0 per (session, task class, tier, arm) that had a
-successful call before the merge: credit by role, not per call. Rows without a session are never labelled. Closed
-unmerged PRs give nothing unless `--label-unmerged` (quality 0.0). Labels are appended to `labels.jsonl` with a
+successful call before the merge: credit by role, not per call. Only rows of a client the governor verified count
+(`attested_client` on the row): session and task class are caller claims, so an unverified or anonymous caller
+cannot earn labels by naming a branch that is about to merge. Rows without a session are never labelled. Closed
+unmerged PRs give nothing unless `--label-unmerged` (quality 0.0). Owner and repo are case-folded (send them lower
+case), the branch is not; a PR from a fork never matches. PRs merged before the oldest row still on disk
+(`shadow_rows.jsonl` and `.1`) are counted in `prs_before_oldest_row`, not labelled. Labels are appended to `labels.jsonl` with a
 deterministic `label_id`, so reruns append nothing twice; `--dry-run` writes nothing and prints what it would write.
 
 The router replays `labels.jsonl` into its cells when it starts (its state is in memory) and reads appended labels

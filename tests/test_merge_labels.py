@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import random
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
+from loci_litellm import client_keys
 from loci_litellm import colony_router as cr
 from loci_litellm import merge_labeller as ml
 from loci_litellm.colony_router import CellStore, ColonyRouter, LabelFeed, LociColonyRouter, RouteRequest, ShadowRecorder
@@ -52,10 +54,13 @@ def make_router(clock: Clock, rows_path: Path | None = None, **kw) -> ColonyRout
 _CALLS = iter(range(1, 1_000_000))
 
 
-def call(router: ColonyRouter, session: str, task_class: str, arm: str, ok: bool = True, tier: str = "-") -> None:
-    """One real decision + outcome through the router (the rows the labeller reads are the router's own)."""
+def call(router: ColonyRouter, session: str, task_class: str, arm: str, ok: bool = True, tier: str = "-",
+         attested: str = "loci-mcp") -> None:
+    """One real decision + outcome through the router (the rows the labeller reads are the router's own).
+    `attested` is the client the governor verified for the call ("" = none)."""
     call_id = f"call-{next(_CALLS)}"
-    router.decide(RouteRequest(requested=arm, session_id=session, task_class=task_class, tier=tier, call_id=call_id))
+    router.decide(RouteRequest(requested=arm, session_id=session, task_class=task_class, tier=tier, call_id=call_id,
+                               attested=attested))
     router.observe_result(arm, ok, call_id=call_id, quality=1.0 if ok else 0.0)
 
 
@@ -484,3 +489,122 @@ def test_role_usage_keeps_only_rows_with_a_session(learn: Path) -> None:
                                                 for arm in ("arm-a", "arm-b", "arm-c"))
     assert [ok for _, ok in usage[MERGED_HASH][("build", "-", "arm-a")]] == [True] * 4
     assert (stats["rows_read"], stats["rows_without_session"]) == (28, 6)   # 14 calls x (decision + outcome)
+
+
+# --- review fixes: attestation, file replacement, case, rotated rows ------------------------------
+
+def test_rows_record_the_governor_attested_client(monkeypatch) -> None:
+    monkeypatch.setenv("LOCI_ROUTER_SHADOW", "1")
+    client_keys.attest("gov-attest-1", "hermes")
+    data = {"model": "arm-a", "litellm_call_id": "att-1",
+            "metadata": {"loci_governor_id": "gov-attest-1", "session_id": MERGED_SESSION}}
+    assert cr.request_from_data(data).attested == "hermes"
+    router = make_router(Clock())
+    router.decide(cr.request_from_data(data))
+    router.observe_result("arm-a", True, call_id="att-1", quality=1.0)
+    assert [r["attested_client"] for r in router.recorder.rows()] == ["hermes", "hermes"]
+
+
+@pytest.mark.parametrize("metadata", [
+    {"loci_client": "hermes", "session_id": MERGED_SESSION},                 # claimed, never attested
+    {"loci_governor_id": "gov-never-issued", "session_id": MERGED_SESSION},  # an id the governor never issued
+    {"loci_governor_id": "gov-anon-1", "session_id": MERGED_SESSION},        # attested as anonymous
+])
+def test_a_claimed_or_anonymous_client_is_not_attested(metadata) -> None:
+    client_keys.attest("gov-anon-1", "anonymous")
+    assert cr.request_from_data({"model": "arm-a", "metadata": metadata}).attested == ""
+
+
+def test_an_outcome_without_a_decision_takes_the_attestation_from_its_own_metadata(monkeypatch) -> None:
+    monkeypatch.setenv("LOCI_ROUTER_SHADOW", "1")
+    client_keys.attest("gov-attest-2", "bma-offload")
+    callback = LociColonyRouter(make_router(Clock()))
+    reply = type("R", (), {"choices": [type("C", (), {"message": type("M", (), {"content": "ok", "tool_calls": None})(),
+                                                        "finish_reason": "stop"})()]})()
+    for call_id, meta in (("o-att", {"loci_governor_id": "gov-attest-2"}), ("o-claim", {"loci_client": "bma-offload"})):
+        kwargs = {"litellm_call_id": call_id, "litellm_params": {"metadata": {"model_group": "arm-a", **meta}}}
+        asyncio.run(callback.async_log_success_event(kwargs, reply, None, None))
+    assert [(r["call_id"], r["attested_client"]) for r in callback.router.recorder.rows()] == [
+        ("o-att", "bma-offload"), ("o-claim", "")]
+
+
+def test_unattested_rows_claiming_a_merged_session_get_no_label(tmp_path: Path) -> None:
+    learn = tmp_path / "learn"
+    router = make_router(Clock(), learn / cr.ROWS_FILE)
+    for arm in ("arm-a", "arm-b"):
+        call(router, MERGED_SESSION, "build", arm, attested="")
+    router.recorder.flush()
+    summary = ml.run([REPO], str(learn), fetch=gh())
+    assert (read_labels(learn), summary["rows_unattested"]) == ([], 2)
+
+
+def test_the_same_rows_attested_by_the_governor_are_labelled(tmp_path: Path) -> None:
+    learn = tmp_path / "learn"
+    router = make_router(Clock(), learn / cr.ROWS_FILE)
+    for arm in ("arm-a", "arm-b"):
+        call(router, MERGED_SESSION, "build", arm, attested="hermes")
+    router.recorder.flush()
+    summary = ml.run([REPO], str(learn), fetch=gh())
+    assert roles(read_labels(learn)) == {(MERGED_HASH, "build", arm, "-", 1.0, 41) for arm in ("arm-a", "arm-b")}
+    assert summary["rows_unattested"] == 0
+
+
+def test_an_outcome_inherits_the_attestation_of_its_decision_and_is_labelled(tmp_path: Path) -> None:
+    learn = tmp_path / "learn"
+    router = make_router(Clock(), learn / cr.ROWS_FILE)
+    router.decide(RouteRequest(requested="arm-a", session_id=MERGED_SESSION, task_class="build", call_id="d-att",
+                               attested="hermes"))
+    row = router.observe_result("arm-a", True, call_id="d-att", quality=1.0, attested_client="")
+    assert row["attested_client"] == "hermes"
+    router.recorder.flush()
+    ml.run([REPO], str(learn), fetch=gh())
+    assert roles(read_labels(learn)) == {(MERGED_HASH, "build", "arm-a", "-", 1.0, 41)}
+
+
+def test_a_replaced_labels_file_at_least_as_large_is_read_from_the_start(tmp_path: Path) -> None:
+    path = tmp_path / "labels.jsonl"
+    write_labels(path, [label("R1")])
+    clock = Clock()
+    router = make_router(clock, labels=LabelFeed(str(path), weight=10.0, interval_s=30.0))
+    replacement = tmp_path / "labels.new"
+    write_labels(replacement, [label("R2", arm="arm-b"), label("R3", arm="arm-c"), label("R4", task_class="review")])
+    os.replace(replacement, path)
+    clock.now += 30.0
+    assert router.ingest_labels() == 3
+    assert [router.cells.n(a, tc, "-") for a, tc in (("arm-b", "build"), ("arm-c", "build"), ("arm-a", "review"))] \
+        == [1, 1, 1]
+
+
+def test_an_appended_file_is_not_mistaken_for_a_replacement(tmp_path: Path) -> None:
+    path = tmp_path / "labels.jsonl"
+    write_labels(path, [label("R1")])
+    clock = Clock()
+    feed = LabelFeed(str(path), weight=10.0, interval_s=30.0)
+    router = make_router(clock, labels=feed)
+    write_labels(path, [label("R2", arm="arm-b")], mode="a")
+    clock.now += 30.0
+    assert (router.ingest_labels(), feed.replaced) == (1, 0)
+
+
+def test_owner_and_repo_are_case_folded_but_the_branch_is_not(tmp_path: Path) -> None:
+    learn = tmp_path / "learn"
+    router = make_router(Clock(), learn / cr.ROWS_FILE)
+    call(router, f"{REPO}@Feat/Mixed-Case", "build", "arm-a")          # the client sends owner/repo lower case
+    call(router, f"{REPO}@feat/mixed-case", "build", "arm-b")          # a different branch on a case-sensitive host
+    router.recorder.flush()
+    pr = dict(MERGED_PR, headRefName="Feat/Mixed-Case")
+    ml.run(["RJMendez/Loci"], str(learn), fetch=FakeGh([pr]))
+    labels = read_labels(learn)
+    assert roles(labels) == {(cr.session_hash(f"{REPO}@Feat/Mixed-Case"), "build", "arm-a", "-", 1.0, 41)}
+    assert {l["repo"] for l in labels} == {REPO}
+
+
+def test_prs_merged_before_the_oldest_row_are_counted_as_out_of_range(learn: Path) -> None:
+    old = dict(MERGED_PR, number=7, headRefName="feat/ancient", mergedAt="2026-01-01T00:00:00Z")
+    summary = ml.run([REPO], str(learn), fetch=FakeGh([MERGED_PR, old]))
+    assert (summary["prs_before_oldest_row"], summary["rows_oldest_ts"], summary["labels_new"]) == (1, T0, 6)
+
+
+def test_no_pr_is_out_of_range_when_every_merge_is_after_the_oldest_row(learn: Path) -> None:
+    summary = ml.run([REPO], str(learn), fetch=gh())
+    assert summary["prs_before_oldest_row"] == 0
