@@ -89,7 +89,13 @@ def verified(name: str, governor_id: str) -> dict:
     ({"attest": ("anonymous", "g2"), "requester_ip_address": "10.0.0.5"}, {}, "ip:10.0.0.5"),
     ({"user_api_key_alias": "team-x", "requester_ip_address": "10.0.0.5", "user_api_key_hash": "f" * 64}, {}, "key:team-x"),
     ({"requester_ip_address": "10.0.0.5", "user_api_key_hash": "f" * 64, "caller": "c"},
-     {"x-loci-client": "fake0", "user-agent": "ua/1"}, "ip:10.0.0.5"),
+     {"x-loci-client": "fake0", "user-agent": "ua/1"}, "keyhash:ffffffffffff"),
+    ({"requester_ip_address": "10.0.0.5", "caller": "c"}, {"x-loci-client": "fake0", "user-agent": "ua/1"}, "ip:10.0.0.5"),
+    ({"requester_ip_address": "127.0.0.1", "caller": "c"}, {"x-loci-client": "fake0"}, "anon"),
+    ({"requester_ip_address": "::1"}, {}, "anon"),
+    ({"requester_ip_address": "169.254.10.1"}, {}, "anon"),
+    ({"requester_ip_address": "192.168.1.20"}, {}, "ip:192.168.1.20"),
+    ({"requester_ip_address": "not-an-address"}, {}, "anon"),
     ({"user_api_key_hash": "0123456789abcdef" * 4, "caller": "c"}, {"user-agent": "ua/1"}, "keyhash:0123456789ab"),
     ({"caller": "c-meta"}, {"x-loci-client": "c-head", "user-agent": "ua/1"}, "anon"),
     ({}, {}, "anon"),
@@ -233,8 +239,10 @@ def streamed_tool_call(arguments: str) -> NS:
     (False, None, asyncio.CancelledError(), None),
     (False, None, ClientDisconnect(), None),
     (False, None, http(499), None),
-    (True, reasoning("", "thought it through"), None, 1.0),
-    (True, reasoning("", "thought it through", finish="length"), None, cr.LENGTH_QUALITY),
+    (True, reasoning("", "thought it through"), None, 0.0),        # reasoning but no answer: the null-content failure
+    (True, reasoning(None, "thought it through"), None, 0.0),
+    (True, reasoning("", "thought it through", finish="length"), None, 0.0),
+    (True, reasoning("the answer", "thought it through"), None, 1.0),
     (True, reasoning("", ""), None, 0.0),
     (True, streamed_tool_call('{"q": 1}'), None, 1.0),
     (True, streamed_tool_call('{"q": '), None, 0.0),
@@ -412,3 +420,38 @@ async def test_a_provider_503_on_the_same_fixture_deposits_alarm_and_a_zero_labe
     assert cb.router.board.values("arm-a", clock.now)["alarm"] == 0.18
     assert cb.router.cells.posterior("arm-a", "unclassified", "-") == (1.0, 2.0)
     assert cb.router.stats()["client_aborts"] == 0
+
+
+@pytest.mark.asyncio
+async def test_on_litellm_metadata_routes_the_identity_and_labels_come_from_litellm_metadata() -> None:
+    # /v1/messages and /responses: litellm_params.metadata is the provider's (user_id); the proxy's and the
+    # governor's fields are in litellm_params.litellm_metadata.
+    clock = Clock()
+    cb = callback(clock)
+    for i, lm in enumerate((verified("hermes", "g-m1"), {"requester_ip_address": "10.0.0.6"}, verified("hermes", "g-m2"))):
+        kw = {"litellm_call_id": f"m{i}", "exception": http(503),
+              "litellm_params": {"metadata": {"user_id": "u-1", "model_group": "arm-a"}, "litellm_metadata": lm}}
+        await cb.async_log_failure_event(kw, None, datetime.now(), datetime.now())
+        clock.now += 10.0
+    labelled = {"litellm_call_id": "m9", "litellm_params": {
+        "metadata": {"user_id": "u-1", "model_group": "arm-b"},
+        "litellm_metadata": {**verified("labeller", "g-m9"), "loci_quality": 0.25}}}
+    await cb.async_log_success_event(labelled, response("fine"), datetime.now(), datetime.now())
+
+    assert excluded(cb.router) == {"arm-a": "unhealthy"}
+    assert cb.router.cells.posterior("arm-b", "unclassified", "-") == (1.25, 1.75)
+
+
+@pytest.mark.asyncio
+async def test_on_litellm_metadata_routes_the_decision_reads_litellm_metadata() -> None:
+    clock = Clock()
+    cb = callback(clock)
+    for i, ip in enumerate(("10.0.0.5", "10.0.0.6", "10.0.0.5")):
+        data = {"model": "arm-a", "litellm_call_id": f"v{i}", "messages": [{"role": "user", "content": "q"}],
+                "metadata": {"user_id": "u-1"},
+                "litellm_metadata": {"session_id": f"s{i}", "requester_ip_address": ip}}
+        await cb.async_pre_call_hook(None, None, data, "anthropic_messages")
+        await cb.async_log_failure_event(failure_kwargs(f"v{i}"), None, datetime.now(), datetime.now())
+        clock.now += 10.0
+
+    assert excluded(cb.router) == {"arm-a": "unhealthy"}

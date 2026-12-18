@@ -90,4 +90,13 @@ def attested_client(metadata: Any) -> Optional[str]:
     if not isinstance(governor_id, str) or not governor_id:
         return None
     with _ATTESTED_LOCK:
-        return _ATTESTED.get(governor_id)
+        client = _ATTESTED.get(governor_id)
+        if client is not None:
+            _ATTESTED.move_to_end(governor_id)       # least recently used goes first; a read keeps it in flight
+        return client
+
+
+def forget(governor_id: str) -> None:
+    """Drop the record of a call the governor refused after attesting it."""
+    with _ATTESTED_LOCK:
+        _ATTESTED.pop(governor_id, None)

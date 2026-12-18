@@ -37,7 +37,7 @@ Outcomes (success and failure callbacks) feed two learning signals, still shadow
     channels nor the cells.
   - Quality: every other finished call is labelled for its cell (arm, task class, tier; taken from the decision,
     else the call metadata) with `outcome_quality` (failure 0 incl. 401/403/404; 400/413/422 unlabelled;
-    empty answer or a tool call with non-JSON arguments 0; reasoning-only answers count as answers;
+    empty answer (reasoning text alone included) or a tool call with non-JSON arguments 0;
     finish_reason "length" LENGTH_QUALITY; else 1) and fed to CellStore.observe. A finite number in [0, 1]
     in the request metadata `loci_quality` overrides it only on a successful call from a client the
     governor verified (`quality_labels`); otherwise it is ignored and counted (`quality_label_untrusted`,
@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 import math
@@ -286,29 +287,53 @@ _CALLER_LEN = 64
 def caller_of(metadata: Mapping, headers: Optional[Mapping] = None) -> str:
     """The caller's identity for the failure quorum, counting only what a client cannot trivially fake.
 
-    `client:<name>` for a client the governor verified (attested, not "anonymous"); else `key:<alias>` (set by
-    the proxy's auth, not the body); else `ip:<requester_ip_address>` (the proxy's peer address); else
-    `keyhash:<first 12 of user_api_key_hash>`; else "anon". Claimed names (`caller`, `x-loci-client`) and the
-    User-Agent are deliberately ignored: one source rotating them is still one source. `headers` is accepted
-    for call-site symmetry and not read."""
+    `client:<name>` for a client the governor verified (attested, not "anonymous"); else `key:<alias>` and
+    `keyhash:<first 12 of user_api_key_hash>` (both set by the proxy's auth, not the body); else
+    `ip:<requester_ip_address>` (the proxy's peer address) when it is a routable address; else "anon".
+    Claimed names (`caller`, `x-loci-client`) and the User-Agent are deliberately ignored: one source rotating
+    them is still one source. `headers` is accepted for call-site symmetry and not read.
+
+    A loopback, link-local or unspecified peer is no identity: every local process (and a local tunnel such
+    as cloudflared) shares it. WARNING: with LiteLLM's `general_settings.use_x_forwarded_for: true`,
+    `requester_ip_address` is copied from the X-Forwarded-For header and becomes caller-controlled."""
     verified = attested_client(metadata)
     if verified and verified != _ANONYMOUS_CLIENT:
         return f"client:{verified}"[:_CALLER_LEN]
     if metadata.get("user_api_key_alias"):
         return f"key:{metadata['user_api_key_alias']}"[:_CALLER_LEN]
-    address = metadata.get("requester_ip_address")
-    if address and str(address).strip():
-        return f"ip:{str(address).strip()}"[:_CALLER_LEN]
     if metadata.get("user_api_key_hash"):
         return f"keyhash:{str(metadata['user_api_key_hash'])[:12]}"
-    return "anon"
+    address = _routable_address(metadata.get("requester_ip_address"))
+    return f"ip:{address}" if address else "anon"
+
+
+def _routable_address(value: Any) -> str:
+    """The address as text when it names one remote peer; "" for loopback, link-local, unspecified or junk."""
+    try:
+        address = ipaddress.ip_address(str(value or "").strip())
+    except ValueError:
+        return ""
+    if address.is_loopback or address.is_link_local or address.is_unspecified:
+        return ""
+    return str(address)
+
+
+def _proxy_metadata(data: Mapping) -> dict:
+    """`metadata` merged with `litellm_metadata`, the latter winning: on /v1/messages, /responses, batches and
+    files LiteLLM keeps the proxy's (and the governor's) fields in `litellm_metadata`, and `metadata` is the
+    provider's request field."""
+    merged: dict = {}
+    for key in ("metadata", "litellm_metadata"):
+        if isinstance(data.get(key), Mapping):
+            merged.update(data[key])
+    return merged
 
 
 def request_from_data(data: Mapping) -> RouteRequest:
     """Describe a LiteLLM request body. Session id, task class and tier come from metadata or the
     `x-loci-session` / `x-loci-task-class` / `x-loci-tier` headers; a delegated read-write run is flagged by
     `metadata.delegated_write` or the header `x-loci-delegation: rw|write`."""
-    metadata = data.get("metadata") if isinstance(data.get("metadata"), Mapping) else {}
+    metadata = _proxy_metadata(data)
     headers = _headers(data)
 
     def pick(key: str, header: str, default: str) -> str:
@@ -384,8 +409,9 @@ def outcome_quality(ok: bool, response: Any, *, exc: Optional[BaseException] = N
 
     Failure: 0.0 (including 401/403/404/408/429), except a client abort and a request the caller got wrong
     (400, 413, 422 and other 4xx), which are None. Success: None when the response has no chat choices
-    (embeddings, unknown shapes); 0.0 when no choice carries text, reasoning text or a tool call (under
-    `message` or a stream's `delta`), or a tool call's arguments are not valid JSON; LENGTH_QUALITY when the
+    (embeddings, unknown shapes); 0.0 when no choice carries text or a tool call (under
+    `message` or a stream's `delta`; reasoning text alone is not an answer), or a tool call's arguments
+    are not valid JSON; LENGTH_QUALITY when the
     first choice stopped at the length limit; else 1.0."""
     if not ok:
         if is_client_abort(exc, status):
@@ -405,8 +431,6 @@ def outcome_quality(ok: bool, response: Any, *, exc: Optional[BaseException] = N
             text = _field(choice, "text")
         if isinstance(text, list):
             text = "".join(str(_field(part, "text") or "") for part in text)
-        if not (isinstance(text, str) and text.strip()) and message is not None:
-            text = _field(message, "reasoning_content") or _field(message, "reasoning")
         calls = (_field(message, "tool_calls") or []) if message is not None else []
         for call in calls:
             arguments = _field(_field(call, "function"), "arguments")
@@ -1396,8 +1420,7 @@ class LociColonyRouter(CustomLogger):
         if not shadow_enabled() or not isinstance(data, dict):
             return None
         router = self.router
-        meta = data.get("metadata")
-        pinned = isinstance(meta, dict) and meta.get("loci_explore_allowed") is False
+        pinned = _proxy_metadata(data).get("loci_explore_allowed") is False
         try:
             decision = router.decide(request_from_data(data))
             if not pinned and decision.acted and decision.model and decision.model != data.get("model"):
@@ -1427,7 +1450,8 @@ class LociColonyRouter(CustomLogger):
         params = kwargs.get("litellm_params") if isinstance(kwargs.get("litellm_params"), dict) else {}
         slo = kwargs.get("standard_logging_object") if isinstance(kwargs.get("standard_logging_object"), dict) else {}
         metadata: dict = {}
-        for source in (slo.get("metadata"), kwargs.get("metadata"), params.get("metadata")):
+        for source in (slo.get("metadata"), kwargs.get("metadata"), params.get("metadata"),
+                       kwargs.get("litellm_metadata"), params.get("litellm_metadata")):
             if isinstance(source, dict):
                 metadata.update({k: v for k, v in source.items() if v not in (None, "")})
         headers: Mapping = {}
