@@ -132,7 +132,7 @@ Read once at import (restart to change) unless marked "per call". Defaults are t
 | `LOCI_MEM_EMBED_TIMEOUT` | `3.0` | Seconds for the writer's embedding request. Per call. |
 | `LOCI_MEM_QDRANT_TIMEOUT` | `2.0` | Seconds for the writer's upsert. Per call. |
 | `LOCI_CB_FAILURE_THRESHOLD` | `5` | Consecutive transient failures before a model group's circuit opens (no time window). |
-| `LOCI_COST_LEDGER_FILE` | `[cost] ledger_file`, else `~/.loci/litellm_cost_ledger.jsonl` | Ledger path. Rows hold `agent` and `key_alias`; treat as sensitive. Per call. |
+| `LOCI_COST_LEDGER_FILE` | `[cost] ledger_file`, else `~/.loci/litellm_cost_ledger.jsonl` | Ledger path. Rows hold `agent`, `key_alias` and `client_id`; treat as sensitive. Since 2026-12-18 `client_id` falls back to the client the governor verified for the call (`anonymous` for a caller without a valid secret) when no `loci_client_id` label is set; before that it was empty on every governor-processed row. A `loci_client` the caller wrote into the body is never used. Per call. |
 | `LOCI_COST_LEDGER_MAX_BYTES` | `50000000` | At this size the ledger is renamed to `<file>.1` (replacing an older one) and a new one starts. `0` disables rotation. Per call. |
 | `LOCI_COST_LEDGER_DISABLED` | unset | `1` stops the ledger once registered. Per call. |
 | `LOCI_CONFIG_HASH` | unset | Label written to the ledger as `config_hash` (first 12 characters). Unset: a hash of the file named by `CONFIG_FILE_PATH`, re-read when its size or mtime changes; empty if neither is usable. Per call. |

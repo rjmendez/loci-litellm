@@ -16,7 +16,9 @@ failure, and stays out of empty_response); latency_s is null when unknown.
 Correlation fields (never any prompt or response text): session_id is the first 12 hex characters of the
 sha256 of the caller's session id (empty when none), never the raw id; has_tools is true when the request
 offered tools or functions; task_class, client_id and prefix_hash are labels a router or hook put in the
-request metadata (`loci_task_class`, `loci_client_id` else the governor's `loci_client`, `loci_prefix_hash`; empty when absent, truncated to
+request metadata (`loci_task_class`, `loci_client_id` else the client the governor attested for the call
+(`anonymous` for an unproven caller; never a `loci_client` the caller wrote itself; since 2026-12-18),
+`loci_prefix_hash`; empty when absent, truncated to
 24, 32 and 12 characters; prefix_hash is computed from the request by loci_litellm.prefix_hash when the
 metadata has none, unless LOCI_LEDGER_PREFIX_HASH=0); max_tokens is the requested output cap (null when unset); config_hash is
 LOCI_CONFIG_HASH, else the first 12 hex characters of the sha256 of the file named by CONFIG_FILE_PATH
@@ -44,6 +46,7 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 
 from litellm.integrations.custom_logger import CustomLogger
+from loci_litellm.client_keys import attested_client
 from loci_litellm.backend_resolver import BackendResolver, ledger_path  # noqa: F401  (re-exported)
 from loci_litellm.fileutil import append_line, env_int
 from loci_litellm.prefix_hash import prefix_hash, request_of
@@ -335,7 +338,8 @@ class LociCostLedger(CustomLogger):
             "prefix_hash": (_meta_str(sources, ("loci_prefix_hash",), _PREFIX_LEN)
                             or _request_prefix_hash(kwargs)),
             "max_tokens": _max_tokens(slo, kwargs),
-            "client_id": _meta_str(sources, ("loci_client_id", "client_id", "loci_client"), _CLIENT_ID_LEN),
+            "client_id": (_meta_str(sources, ("loci_client_id", "client_id"), _CLIENT_ID_LEN)
+                          or str(attested_client(meta_params) or "")[:_CLIENT_ID_LEN]),
             "config_hash": _config_hash(),
             "cache_regime": os.environ.get("LOCI_CACHE_REGIME", "").strip()[:_CACHE_REGIME_LEN],
             "finish_reason": _first_finish_reason(response_obj) if ok else "",

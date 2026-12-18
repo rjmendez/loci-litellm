@@ -28,16 +28,20 @@ What it does per request (in memory, well under 3 ms without the Thompson shadow
 The only "action" is the log row. See `stats()` for every degraded condition (counted, never silent).
 
 Outcomes (success and failure callbacks) feed two learning signals, still shadow only:
-  - Failure quorum: each transient failure is attributed to a caller (`caller_of`: the governor's verified
-    `loci_client`, else the claimed `caller` / `x-loci-client`, else `key:<alias>`, `keyhash:<hash12>`,
-    `ua:<User-Agent>`, else "anon"; an outcome without any falls back to the caller recorded at decision time).
-    Refusals raised by this proxy's own hooks (governor, caller policy) are not provider evidence: they are
-    counted in `local_rejections` and touch neither the channels nor the cells.
+  - Failure quorum: each transient failure is attributed to an identity a client cannot trivially fake
+    (`caller_of`: `client:<name>` for a client the governor verified, else `key:<alias>`, else
+    `ip:<requester_ip_address>`, else `keyhash:<hash12>`, else "anon"; claimed names and the User-Agent are
+    ignored). An outcome without one falls back to the identity recorded at decision time. Refusals raised by
+    this proxy's own hooks (governor, caller policy) and client aborts (cancelled task, ClientDisconnect, 499)
+    are not provider evidence: counted in `local_rejections` / `client_aborts`, they touch neither the
+    channels nor the cells.
   - Quality: every other finished call is labelled for its cell (arm, task class, tier; taken from the decision,
-    else the call metadata) with `outcome_quality` (failure 0, permanent 4xx unlabelled, empty answer or a tool
-    call with non-JSON arguments 0, finish_reason "length" LENGTH_QUALITY, else 1) and fed to CellStore.observe.
-    A finite number in [0, 1] in the request metadata `loci_quality` overrides it (`quality_labels`); any other
-    value there is ignored and counted (`quality_label_invalid`).
+    else the call metadata) with `outcome_quality` (failure 0 incl. 401/403/404; 400/413/422 unlabelled;
+    empty answer or a tool call with non-JSON arguments 0; reasoning-only answers count as answers;
+    finish_reason "length" LENGTH_QUALITY; else 1) and fed to CellStore.observe. A finite number in [0, 1]
+    in the request metadata `loci_quality` overrides it only on a successful call from a client the
+    governor verified (`quality_labels`); otherwise it is ignored and counted (`quality_label_untrusted`,
+    `quality_label_on_failure`, `quality_label_invalid`).
 All router state (channels, quorum logs, cells, pending decisions) is in memory and is lost on restart.
 Merge labels (loci_litellm.merge_labeller: one quality label per merged PR session role) in
 <LOCI_ROUTER_LEARN_DIR>/labels.jsonl are replayed into the cells at start and tailed from the outcome path (LabelFeed),
@@ -74,6 +78,7 @@ from typing import Any, Callable, Mapping, Optional
 from litellm.integrations.custom_logger import CustomLogger
 from loci_litellm.capability_gate import needs_tools
 from loci_litellm.channels import ChannelBoard
+from loci_litellm.client_keys import attested_client
 from loci_litellm.fileutil import append_line, env_int
 
 logger = logging.getLogger("loci_litellm.colony_router")
@@ -284,24 +289,24 @@ _ANONYMOUS_CLIENT = "anonymous"   # the governor's name for a caller that did no
 _CALLER_LEN = 64
 
 
-def caller_of(metadata: Mapping, headers: Mapping) -> str:
-    """Who sent the call, for the failure quorum (distinct callers). The most specific identity wins:
-    the governor's verified `loci_client` (unless it is "anonymous"), then the claimed `caller` metadata or
-    `x-loci-client` header, then `key:<user_api_key_alias>`, `keyhash:<first 12 of user_api_key_hash>`,
-    `ua:<User-Agent>`, else "anon". `headers` keys must be lower case."""
-    verified = metadata.get("loci_client")
-    if verified and str(verified) != _ANONYMOUS_CLIENT:
-        return str(verified)[:_CALLER_LEN]
-    claimed = metadata.get("caller") or headers.get("x-loci-client")
-    if claimed and str(claimed).strip():
-        return str(claimed).strip()[:_CALLER_LEN]
+def caller_of(metadata: Mapping, headers: Optional[Mapping] = None) -> str:
+    """The caller's identity for the failure quorum, counting only what a client cannot trivially fake.
+
+    `client:<name>` for a client the governor verified (attested, not "anonymous"); else `key:<alias>` (set by
+    the proxy's auth, not the body); else `ip:<requester_ip_address>` (the proxy's peer address); else
+    `keyhash:<first 12 of user_api_key_hash>`; else "anon". Claimed names (`caller`, `x-loci-client`) and the
+    User-Agent are deliberately ignored: one source rotating them is still one source. `headers` is accepted
+    for call-site symmetry and not read."""
+    verified = attested_client(metadata)
+    if verified and verified != _ANONYMOUS_CLIENT:
+        return f"client:{verified}"[:_CALLER_LEN]
     if metadata.get("user_api_key_alias"):
         return f"key:{metadata['user_api_key_alias']}"[:_CALLER_LEN]
+    address = metadata.get("requester_ip_address")
+    if address and str(address).strip():
+        return f"ip:{str(address).strip()}"[:_CALLER_LEN]
     if metadata.get("user_api_key_hash"):
         return f"keyhash:{str(metadata['user_api_key_hash'])[:12]}"
-    agent = headers.get("user-agent")
-    if agent and str(agent).strip():
-        return f"ua:{str(agent).strip()[:60]}"
     return "anon"
 
 
@@ -368,17 +373,31 @@ def _status_of(exc: Optional[BaseException], status: Optional[int]) -> Optional[
     return status if isinstance(status, int) and not isinstance(status, bool) else None
 
 
+_ARM_FAULT_4XX = frozenset({401, 403, 404, 408, 429})   # key revoked, no access, model gone, timeout, rate limit
+_ABORT_NAMES = frozenset({"ClientDisconnect", "ClientDisconnected"})
+
+
+def is_client_abort(exc: Optional[BaseException], status: Optional[int] = None) -> bool:
+    """The client went away (task cancelled, starlette ClientDisconnect, nginx-style 499): not the arm's doing."""
+    if isinstance(exc, asyncio.CancelledError) or _status_of(exc, status) == 499:
+        return True
+    return exc is not None and type(exc).__name__ in _ABORT_NAMES
+
+
 def outcome_quality(ok: bool, response: Any, *, exc: Optional[BaseException] = None,
                     status: Optional[int] = None) -> Optional[float]:
     """Deterministic quality in [0, 1] of a finished call, or None when the call says nothing about the arm.
 
-    Failure: 0.0, except a permanent client error (4xx other than 408/429), which is None. Success: None
-    when the response has no chat choices (embeddings, unknown shapes); 0.0 when no choice carries text or a
-    tool call, or a tool call's arguments are not valid JSON; LENGTH_QUALITY when the first choice stopped at
-    the length limit; else 1.0."""
+    Failure: 0.0 (including 401/403/404/408/429), except a client abort and a request the caller got wrong
+    (400, 413, 422 and other 4xx), which are None. Success: None when the response has no chat choices
+    (embeddings, unknown shapes); 0.0 when no choice carries text, reasoning text or a tool call (under
+    `message` or a stream's `delta`), or a tool call's arguments are not valid JSON; LENGTH_QUALITY when the
+    first choice stopped at the length limit; else 1.0."""
     if not ok:
+        if is_client_abort(exc, status):
+            return None
         code = _status_of(exc, status)
-        if code is not None and 400 <= code < 500 and code not in (408, 429):
+        if code is not None and 400 <= code < 500 and code not in _ARM_FAULT_4XX:
             return None
         return 0.0
     choices = _field(response, "choices") if response is not None else None
@@ -392,6 +411,8 @@ def outcome_quality(ok: bool, response: Any, *, exc: Optional[BaseException] = N
             text = _field(choice, "text")
         if isinstance(text, list):
             text = "".join(str(_field(part, "text") or "") for part in text)
+        if not (isinstance(text, str) and text.strip()) and message is not None:
+            text = _field(message, "reasoning_content") or _field(message, "reasoning")
         calls = (_field(message, "tool_calls") or []) if message is not None else []
         for call in calls:
             arguments = _field(_field(call, "function"), "arguments")
@@ -407,6 +428,13 @@ def outcome_quality(ok: bool, response: Any, *, exc: Optional[BaseException] = N
     if _field(choices[0], "finish_reason") == "length":
         return LENGTH_QUALITY
     return 1.0
+
+
+def label_trusted(metadata: Mapping) -> bool:
+    """An explicit label counts only from a client the governor verified (a server-side labeller has an
+    envelope entry like any client); a body field from anyone else is ignored."""
+    verified = attested_client(metadata)
+    return bool(verified) and verified != _ANONYMOUS_CLIENT
 
 
 def explicit_quality(metadata: Mapping) -> tuple:
@@ -1051,7 +1079,8 @@ class ColonyRouter:
             "no_session": 0, "spend_unavailable": 0, "control": 0, "explored": 0, "would_change": 0,
             "outcomes": 0, "unmatched_outcomes": 0, "acted": 0, "rollbacks": 0, "marker_write_errors": 0,
             "snapshot_rejected": 0, "invalid_canary_share": 0, "watchdog_ticks": 0, "watchdog_no_data": 0,
-            "watchdog_errors": 0, "local_rejections": 0, "quality_labels": 0, "quality_label_invalid": 0,
+            "watchdog_errors": 0, "local_rejections": 0, "client_aborts": 0, "quality_labels": 0,
+            "quality_label_invalid": 0, "quality_label_untrusted": 0, "quality_label_on_failure": 0,
             "quality_observed": 0, "quality_unlabelled": 0,
         }
         self.labels = labels
@@ -1333,11 +1362,12 @@ class ColonyRouter:
         self.recorder.record(row)
         return row
 
-    def discard(self, call_id: str) -> None:
-        """Drop the pending decision of a call that never reached a provider (a local rejection)."""
+    def discard(self, call_id: str, reason: str = "local_rejections") -> None:
+        """Drop the pending decision of a call that says nothing about its arm (a local rejection, a client
+        abort) and count it under `reason`."""
         if call_id:
             self._pending.pop(call_id, None)
-        self._counters["local_rejections"] += 1
+        self._counters[reason] += 1
 
     def ingest_labels(self, now: Optional[float] = None) -> int:
         """Apply merge labels appended since the last look (at most once per poll interval)."""
@@ -1539,6 +1569,8 @@ class LociColonyRouter(CustomLogger):
             exc = exc if isinstance(exc, BaseException) else None
             if not ok and is_local_rejection(exc):
                 router.discard(call_id)
+            elif not ok and is_client_abort(exc):
+                router.discard(call_id, "client_aborts")
             elif arm_id is not None:
                 try:
                     latency = float((end_time - start_time).total_seconds())
@@ -1547,8 +1579,15 @@ class LociColonyRouter(CustomLogger):
                 metadata, headers = self._call_context(kwargs)
                 caller = caller_of(metadata, headers)
                 label, malformed = explicit_quality(metadata)
-                if malformed:
-                    router._counters["quality_label_invalid"] += 1
+                if label is not None or malformed:
+                    if not label_trusted(metadata):
+                        router._counters["quality_label_untrusted"] += 1
+                        label = None
+                    elif not ok:
+                        router._counters["quality_label_on_failure"] += 1
+                        label = None
+                    elif malformed:
+                        router._counters["quality_label_invalid"] += 1
                 if label is not None:
                     router._counters["quality_labels"] += 1
                 quality = label if label is not None else outcome_quality(ok, response_obj, exc=exc)

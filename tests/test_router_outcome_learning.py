@@ -2,12 +2,14 @@
 that feeds the cell posteriors (CellStore.observe) from the production callback."""
 from __future__ import annotations
 
+import asyncio
 import random
 from datetime import datetime
 from types import SimpleNamespace as NS
 
 import pytest
 
+from loci_litellm import client_keys
 from loci_litellm import colony_router as cr
 from loci_litellm.colony_router import CellStore, ColonyRouter, LociColonyRouter, RouteRequest, caller_of, outcome_quality
 from loci_litellm.governor import GovernorRejection
@@ -69,58 +71,71 @@ def tool_call(arguments: str) -> NS:
 @pytest.fixture(autouse=True)
 def _shadow_on(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LOCI_ROUTER_SHADOW", "1")
+    monkeypatch.setattr(client_keys, "_ATTESTED", client_keys._ATTESTED.__class__())
 
 
-# --- caller resolution --------------------------------------------------------------------------
+def verified(name: str, governor_id: str) -> dict:
+    """Metadata as the governor leaves it for a client that proved itself (the attestation is process-local)."""
+    client_keys.attest(governor_id, name)
+    return {"loci_client": name, "loci_governor_id": governor_id}
+
+
+# --- caller resolution (quorum identity) --------------------------------------------------------
 
 @pytest.mark.parametrize("metadata, headers, expected", [
-    ({"loci_client": "hermes", "caller": "c-meta"}, {"x-loci-client": "c-head", "user-agent": "ua/1"}, "hermes"),
-    ({"loci_client": "anonymous", "caller": "c-meta"}, {"x-loci-client": "c-head"}, "c-meta"),
-    ({"loci_client": "anonymous"}, {"x-loci-client": "c-head", "user-agent": "ua/1"}, "c-head"),
-    ({"user_api_key_alias": "team-x", "user_api_key_hash": "f" * 64}, {"user-agent": "ua/1"}, "key:team-x"),
-    ({"user_api_key_hash": "0123456789abcdef" * 4}, {"user-agent": "ua/1"}, "keyhash:0123456789ab"),
-    ({"loci_client": "anonymous"}, {"user-agent": "Python-urllib/3.14"}, "ua:Python-urllib/3.14"),
-    ({"loci_client": "anonymous"}, {}, "anon"),
+    ({"attest": ("hermes", "g1"), "requester_ip_address": "10.0.0.5", "caller": "c"}, {"x-loci-client": "x"}, "client:hermes"),
+    ({"loci_client": "hermes", "loci_governor_id": "forged", "requester_ip_address": "10.0.0.5"}, {}, "ip:10.0.0.5"),
+    ({"loci_client": "hermes", "requester_ip_address": "10.0.0.5"}, {}, "ip:10.0.0.5"),
+    ({"attest": ("anonymous", "g2"), "requester_ip_address": "10.0.0.5"}, {}, "ip:10.0.0.5"),
+    ({"user_api_key_alias": "team-x", "requester_ip_address": "10.0.0.5", "user_api_key_hash": "f" * 64}, {}, "key:team-x"),
+    ({"requester_ip_address": "10.0.0.5", "user_api_key_hash": "f" * 64, "caller": "c"},
+     {"x-loci-client": "fake0", "user-agent": "ua/1"}, "ip:10.0.0.5"),
+    ({"user_api_key_hash": "0123456789abcdef" * 4, "caller": "c"}, {"user-agent": "ua/1"}, "keyhash:0123456789ab"),
+    ({"caller": "c-meta"}, {"x-loci-client": "c-head", "user-agent": "ua/1"}, "anon"),
     ({}, {}, "anon"),
 ])
-def test_the_caller_is_the_most_specific_identity_the_request_carries(metadata, headers, expected) -> None:
+def test_the_quorum_identity_counts_only_what_a_client_cannot_trivially_fake(metadata, headers, expected) -> None:
+    metadata = dict(metadata)
+    if "attest" in metadata:
+        metadata.update(verified(*metadata.pop("attest")))   # attested after the per-test registry reset
     assert caller_of(metadata, headers) == expected
 
 
-def test_distinct_clients_resolve_to_distinct_callers_and_one_client_to_one() -> None:
-    loci = caller_of({"loci_client": "anonymous"}, {"user-agent": "Python-urllib/3.14"})
-    hermes = caller_of({"loci_client": "hermes"}, {"user-agent": "OpenAI/Python 2.54.0"})
-    loci_again = caller_of({"loci_client": "anonymous"}, {"user-agent": "Python-urllib/3.14"})
+def test_one_source_is_one_identity_whatever_it_claims_and_two_sources_are_two() -> None:
+    a0 = caller_of({"requester_ip_address": "10.0.0.5"}, {"x-loci-client": "fake0", "user-agent": "ua/0"})
+    a1 = caller_of({"requester_ip_address": "10.0.0.5"}, {"x-loci-client": "fake1", "user-agent": "ua/1"})
+    b = caller_of({"requester_ip_address": "10.0.0.6"}, {"x-loci-client": "fake0", "user-agent": "ua/0"})
 
-    assert (loci, hermes, loci_again) == ("ua:Python-urllib/3.14", "hermes", "ua:Python-urllib/3.14")
+    assert (a0, a1, b) == ("ip:10.0.0.5", "ip:10.0.0.5", "ip:10.0.0.6")
 
 
 # --- failure quorum through the production callback ---------------------------------------------
 
 @pytest.mark.asyncio
-async def test_transient_failures_from_two_distinct_callers_mark_the_arm_unhealthy() -> None:
+async def test_transient_failures_from_two_real_sources_mark_the_arm_unhealthy() -> None:
     clock = Clock()
     cb = callback(clock)
-    for i, client in enumerate(("hermes", "anonymous", "hermes")):
-        ua = "OpenAI/Python 2.54.0" if client == "hermes" else "Python-urllib/3.14"
-        kw = failure_kwargs(f"f{i}", meta={"loci_client": client}, headers={"user-agent": ua})
-        await cb.async_log_failure_event(kw, None, datetime.now(), datetime.now())
+    sources = (verified("hermes", "g-h1"), {"requester_ip_address": "10.0.0.6"}, verified("hermes", "g-h2"))
+    for i, meta in enumerate(sources):
+        await cb.async_log_failure_event(failure_kwargs(f"f{i}", meta=meta), None, datetime.now(), datetime.now())
         clock.now += 10.0
 
     assert excluded(cb.router) == {"arm-a": "unhealthy"}
 
 
 @pytest.mark.asyncio
-async def test_the_same_callers_transient_failures_never_mark_the_arm_unhealthy() -> None:
+async def test_one_source_rotating_claimed_names_and_agents_cannot_open_the_quorum() -> None:
     clock = Clock()
     cb = callback(clock)
     for i in range(5):
-        kw = failure_kwargs(f"f{i}", meta={"loci_client": "hermes"}, headers={"user-agent": "OpenAI/Python 2.54.0"})
+        kw = failure_kwargs(f"f{i}", meta={"requester_ip_address": "10.0.0.5", "caller": f"meta{i}",
+                                           "loci_client": f"forged{i}"},
+                            headers={"x-loci-client": f"fake{i % 2}", "user-agent": f"ua/{i}"})
         await cb.async_log_failure_event(kw, None, datetime.now(), datetime.now())
         clock.now += 10.0
 
     assert excluded(cb.router) == {}
-    # the five failures were all seen (0.18 per failure, 10 s apart, 180 s half-life); one caller is no quorum
+    # the five failures were all seen (0.18 per failure, 10 s apart, 180 s half-life); one source is no quorum
     assert cb.router.board.values("arm-a", clock.now)["alarm"] == 0.802998
 
 
@@ -128,9 +143,9 @@ async def test_the_same_callers_transient_failures_never_mark_the_arm_unhealthy(
 async def test_an_outcome_without_caller_details_uses_the_caller_recorded_at_decision_time() -> None:
     clock = Clock()
     cb = callback(clock)
-    for i, client in enumerate(("c-one", "c-two", "c-one")):
+    for i, ip in enumerate(("10.0.0.5", "10.0.0.6", "10.0.0.5")):
         data = {"model": "arm-a", "litellm_call_id": f"d{i}", "messages": [{"role": "user", "content": "q"}],
-                "metadata": {"session_id": f"s{i}"}, "proxy_server_request": {"headers": {"x-loci-client": client}}}
+                "metadata": {"session_id": f"s{i}", "requester_ip_address": ip}}
         await cb.async_pre_call_hook(None, None, data, "acompletion")
         await cb.async_log_failure_event(failure_kwargs(f"d{i}"), None, datetime.now(), datetime.now())
         clock.now += 10.0
@@ -177,8 +192,23 @@ async def test_a_local_proxy_rejection_is_not_provider_evidence(rejection) -> No
 
 # --- quality label ------------------------------------------------------------------------------
 
-class Http401(Exception):
-    status_code = 401
+def http(code: int) -> Exception:
+    return type(f"Http{code}", (Exception,), {"status_code": code})(f"status {code}")
+
+
+class ClientDisconnect(Exception):
+    """Same name as starlette.requests.ClientDisconnect: the client went away mid-call."""
+
+
+def reasoning(content, reasoning_content, finish="stop") -> NS:
+    message = NS(content=content, tool_calls=None, reasoning_content=reasoning_content)
+    return NS(choices=[NS(message=message, finish_reason=finish)])
+
+
+def streamed_tool_call(arguments: str) -> NS:
+    """A stream_chunk_builder-style assembly whose choice still carries the tool call under `delta`."""
+    call = NS(id="t1", type="function", function=NS(name="lookup", arguments=arguments))
+    return NS(choices=[NS(delta=NS(content=None, tool_calls=[call]), finish_reason="tool_calls")])
 
 
 @pytest.mark.parametrize("ok, resp, exc, expected", [
@@ -193,7 +223,23 @@ class Http401(Exception):
     (True, None, None, None),
     (False, None, Http503("down"), 0.0),
     (False, None, TimeoutError("timed out"), 0.0),
-    (False, None, Http401("bad key"), None),
+    (False, None, http(401), 0.0),
+    (False, None, http(403), 0.0),
+    (False, None, http(404), 0.0),
+    (False, None, http(429), 0.0),
+    (False, None, http(400), None),
+    (False, None, http(413), None),
+    (False, None, http(422), None),
+    (False, None, asyncio.CancelledError(), None),
+    (False, None, ClientDisconnect(), None),
+    (False, None, http(499), None),
+    (True, reasoning("", "thought it through"), None, 1.0),
+    (True, reasoning("", "thought it through", finish="length"), None, cr.LENGTH_QUALITY),
+    (True, reasoning("", ""), None, 0.0),
+    (True, streamed_tool_call('{"q": 1}'), None, 1.0),
+    (True, streamed_tool_call('{"q": '), None, 0.0),
+    (True, NS(choices=[NS(text="a text completion", finish_reason="stop")]), None, 1.0),
+    (True, NS(choices=[NS(text="", finish_reason="stop")]), None, 0.0),
 ])
 def test_outcome_quality_is_deterministic(ok, resp, exc, expected) -> None:
     assert outcome_quality(ok, resp, exc=exc) == expected
@@ -259,7 +305,8 @@ async def test_an_explicit_label_overrides_the_heuristic() -> None:
     clock = Clock()
     cb = callback(clock)
 
-    await cb.async_log_success_event(success_kwargs("l1", meta={"loci_quality": 0.25}), response("looks fine"),
+    meta = {**verified("labeller", "g-l1"), "loci_quality": 0.25}
+    await cb.async_log_success_event(success_kwargs("l1", meta=meta), response("looks fine"),
                                      datetime.now(), datetime.now())
 
     assert cb.router.cells.posterior("arm-b", "unclassified", "-") == (1.25, 1.75)
@@ -268,12 +315,47 @@ async def test_an_explicit_label_overrides_the_heuristic() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("meta", [
+    {"loci_quality": 0.25},
+    {"loci_quality": 0.25, "loci_client": "hermes"},
+    {"loci_quality": 0.25, "loci_client": "hermes", "loci_governor_id": "forged"},
+    {"loci_quality": 0.25, "anon": True},
+])
+async def test_a_label_from_an_unverified_client_is_ignored_and_counted(meta) -> None:
+    clock = Clock()
+    cb = callback(clock)
+    if meta.pop("anon", False):
+        meta.update(verified("anonymous", "g-anon"))
+
+    await cb.async_log_success_event(success_kwargs("l2", meta=meta), response("looks fine"),
+                                     datetime.now(), datetime.now())
+
+    assert cb.router.cells.posterior("arm-b", "unclassified", "-") == (2.0, 1.0)   # the heuristic's 1.0
+    assert (cb.router.stats()["quality_labels"], cb.router.stats()["quality_label_untrusted"]) == (0, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_label_on_a_failed_call_is_ignored_and_the_failure_scores_zero() -> None:
+    clock = Clock()
+    cb = callback(clock)
+    meta = {**verified("labeller", "g-l3"), "loci_quality": 1.0}
+
+    await cb.async_log_failure_event(failure_kwargs("l3", group="arm-b", meta=meta), None,
+                                     datetime.now(), datetime.now())
+
+    assert cb.router.cells.posterior("arm-b", "unclassified", "-") == (1.0, 2.0)
+    assert cb.router.recorder.rows()[-1]["quality"] == 0.0
+    assert (cb.router.stats()["quality_labels"], cb.router.stats()["quality_label_on_failure"]) == (0, 1)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("bad", ["0.9", 1.5, -0.1, True, float("nan"), float("inf"), [1.0]])
 async def test_a_malformed_label_is_ignored_and_counted(bad) -> None:
     clock = Clock()
     cb = callback(clock)
 
-    await cb.async_log_success_event(success_kwargs("m1", meta={"loci_quality": bad}), response(""),
+    meta = {**verified("labeller", "g-m1"), "loci_quality": bad}
+    await cb.async_log_success_event(success_kwargs("m1", meta=meta), response(""),
                                      datetime.now(), datetime.now())
 
     assert cb.router.cells.posterior("arm-b", "unclassified", "-") == (1.0, 2.0)   # the heuristic's 0.0 label
@@ -286,7 +368,7 @@ async def test_a_call_without_a_label_is_counted_and_moves_no_cell() -> None:
     clock = Clock()
     cb = callback(clock)
 
-    await cb.async_log_failure_event(failure_kwargs("p1", group="arm-b", exc=Http401("bad key")), None,
+    await cb.async_log_failure_event(failure_kwargs("p1", group="arm-b", exc=http(400)), None,
                                      datetime.now(), datetime.now())
 
     assert cb.router.cells.n("arm-b", "unclassified", "-") == 0
@@ -305,3 +387,28 @@ async def test_labelling_never_changes_the_routed_request() -> None:
 
     assert data["model"] == "arm-b"
     assert "loci_router" not in data["metadata"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abort", [asyncio.CancelledError(), ClientDisconnect(), http(499)])
+async def test_a_client_abort_deposits_no_alarm_and_no_label(abort) -> None:
+    clock = Clock()
+    cb = callback(clock)
+
+    await cb.async_log_failure_event(failure_kwargs("a1", exc=abort), None, datetime.now(), datetime.now())
+
+    assert cb.router.board.values("arm-a", clock.now)["alarm"] == 0.0
+    assert cb.router.cells.n("arm-a", "unclassified", "-") == 0
+    assert cb.router.stats()["client_aborts"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_provider_503_on_the_same_fixture_deposits_alarm_and_a_zero_label() -> None:
+    clock = Clock()
+    cb = callback(clock)
+
+    await cb.async_log_failure_event(failure_kwargs("a2", exc=http(503)), None, datetime.now(), datetime.now())
+
+    assert cb.router.board.values("arm-a", clock.now)["alarm"] == 0.18
+    assert cb.router.cells.posterior("arm-a", "unclassified", "-") == (1.0, 2.0)
+    assert cb.router.stats()["client_aborts"] == 0
