@@ -35,6 +35,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 from urllib.parse import quote
 from typing import Any, Callable, Optional
 
@@ -44,7 +45,7 @@ INVESTIGATION_ID = "cairn-trials"
 FACT_TIER = "model_asserted"
 GRADE_TIERS = ("human_authored", "deterministic_derived", "tool_verified")
 
-__all__ = ["RestrictedRun", "SecretInFact", "fact_key", "load_facts", "run", "main"]
+__all__ = ["RestrictedRun", "SecretInFact", "fact_key", "load_facts", "retract", "run", "main"]
 
 
 class RestrictedRun(RuntimeError):
@@ -158,6 +159,43 @@ def _save_ledger(path: str, ledger: dict) -> None:
     os.replace(tmp, path)
 
 
+def _retire(resolve: Callable[..., Any], finding_id: str) -> None:
+    try:
+        resolve(investigation_id=INVESTIGATION_ID, finding_id=finding_id, resolution="superseded")
+    except Exception as exc:
+        if not _ALREADY_RESOLVED.search(str(exc)):              # only Loci's own "already resolved" counts as done
+            raise
+
+
+def retract(ledger_path: str, resolve: Callable[..., Any], *, project: str, reason: str,
+            fact_ids: Optional[list] = None, now: Callable[[], float] = time.time) -> dict:
+    """Withdraw what this ledger stored: resolve each fact finding and its grade finding as `superseded` (Loci
+    marks such findings "do not rely on it" in recall) and move the entries to `ledger["retracted"]` with the
+    reason and time. `fact_ids=None` retracts the whole project. Crash-safe: the finding ids go to
+    `pending_resolve` and the ledger is saved BEFORE any resolve, so a rerun finishes the job. Loci keeps the
+    finding text (it is append-only); this removes it from recall, it does not erase it.
+    Returns {"facts": [...], "findings": [...ids...]}."""
+    ledger = _load_ledger(ledger_path)
+    if ledger.get("project") not in (None, project):
+        raise ValueError(f"ledger {ledger_path} belongs to project {ledger['project']!r}, not {project!r}; nothing retracted")
+    wanted = sorted(set(ledger["facts"]) | set(ledger["grades"])) if fact_ids is None else \
+        sorted(f for f in set(fact_ids) if f in ledger["facts"] or f in ledger["grades"])
+    findings: list = []
+    retracted = ledger.setdefault("retracted", {})
+    for fact_id in wanted:
+        ids = [e["finding_id"] for e in (ledger["facts"].pop(fact_id, None), ledger["grades"].pop(fact_id, None)) if e]
+        ledger["pending_resolve"].extend(i for i in ids if i not in ledger["pending_resolve"])
+        retracted[fact_id] = {"at": now(), "reason": reason[:300], "findings": ids}
+        findings.extend(ids)
+    if wanted:
+        _save_ledger(ledger_path, ledger)                       # the plan is on disk before the first resolve
+    for finding_id in list(ledger["pending_resolve"]):
+        _retire(resolve, finding_id)
+        ledger["pending_resolve"].remove(finding_id)
+        _save_ledger(ledger_path, ledger)
+    return {"facts": wanted, "findings": findings}
+
+
 def _strings(value: Any):
     if isinstance(value, str):
         yield value
@@ -244,11 +282,7 @@ def run(
             _save_ledger(ledger_path, ledger)
 
     def retire(finding_id: str) -> None:
-        try:
-            resolve(investigation_id=INVESTIGATION_ID, finding_id=finding_id, resolution="superseded")
-        except Exception as exc:
-            if not _ALREADY_RESOLVED.search(str(exc)):          # only Loci's own "already resolved" counts as done
-                raise
+        _retire(resolve, finding_id)
 
     if not dry_run and resolve is None and (ledger["pending_resolve"] or any(
             mark.get("prior") for mark in ledger["inflight"].values()) or any(
