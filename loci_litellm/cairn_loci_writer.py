@@ -297,6 +297,8 @@ def run(
             save()
         for slot, mark in sorted(ledger["inflight"].items()):   # a store that may or may not have landed
             landed = find(mark["key"]) if find is not None else None
+            if landed and any(landed in entry.get("findings", []) for entry in ledger.get("retracted", {}).values()):
+                landed = None              # a finding we retracted is not the store that was in flight: store again
             kind, fact_id = slot.split(":", 1)
             if landed:
                 table = ledger["facts"] if kind == "fact" else ledger["grades"]

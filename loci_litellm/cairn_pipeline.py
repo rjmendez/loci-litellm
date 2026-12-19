@@ -155,6 +155,9 @@ def _reconcile_deleted(pid: str, project: dict, ledger: str, labels: str, resolv
     if not healthy or not os.path.exists(ledger):
         return
     stored = cairn_loci_writer._load_ledger(ledger)
+    if stored["pending_resolve"]:                              # an earlier retraction died between plan and resolve
+        cairn_loci_writer.retract(ledger, resolve, project=pid, reason="finishing an earlier retraction",
+                                  fact_ids=[], now=now)
     tracked = set(stored["facts"]) | set(stored["grades"])
     absent = st.setdefault("absent", {})
     gone = {f for f in tracked if f not in project["facts"]}
@@ -174,9 +177,11 @@ def _reconcile_deleted(pid: str, project: dict, ledger: str, labels: str, resolv
     for fact in sorted(gone):
         seen = absent.get(fact)
         if seen is None:
-            absent[fact] = {"first": now()}
-        elif now() - seen["first"] >= RETRACT_DEBOUNCE_S:
-            ready.append(fact)
+            absent[fact] = {"first": now(), "passes": 1}
+        else:
+            seen["passes"] = seen.get("passes", 1) + 1
+            if seen["passes"] >= 2 and now() - seen["first"] >= RETRACT_DEBOUNCE_S:
+                ready.append(fact)
     if ready:
         done = _retract_project(pid, ledger, resolve, labels, "fact deleted in Cairn (absent in two healthy passes)",
                                 now, facts=ready)
@@ -350,17 +355,21 @@ def run_pipeline(
         if projects is None:
             summary["errors"].append(f"no Cairn database at {db}")
         else:
+            loci_down = False
             if start is not None:
                 try:
                     start()
                 except Exception as exc:
                     summary["errors"].append(f"Loci unreachable: {exc!r}"[:300])
                     projects = []
+                    loci_down = True
             bad = None
             try:
                 bad = _db_unhealthy(db)
             except Exception as exc:
                 bad = f"{type(exc).__name__}: {exc}"[:120]
+            if start is not None and not projects:
+                bad = bad or "Loci unreachable"
             if collect_cmd and summary["collected"] is not True:
                 bad = bad or "the collector did not succeed this pass"
             if not projects:
@@ -370,14 +379,34 @@ def run_pipeline(
             if not healthy:
                 summary["retraction_blocked_because"] = bad
             labels_path = os.path.join(learn_dir, "labels.jsonl")
-            for gone_project in sorted(p for p in (os.path.splitext(n)[0] for n in (
+            for gone_project in [] if loci_down else sorted(p for p in (os.path.splitext(n)[0] for n in (
                     os.listdir(os.path.join(workdir, "ledgers")) if os.path.isdir(os.path.join(workdir, "ledgers")) else []))
                     if p not in {_safe(q["id"]) for q in projects}):
-                summary.setdefault("projects_missing", []).append(gone_project)    # reported, never retracted
+                summary.setdefault("projects_missing", []).append(gone_project)    # never retracted: a vanished read
+                if cairn_loci_writer._load_ledger(os.path.join(workdir, "ledgers", f"{gone_project}.json"))["facts"]:
+                    summary["errors"].append(f"{gone_project}: in the ledgers but not in the database; nothing retracted")
             for project in projects:
                 pid = project["id"]
+                ledger = os.path.join(workdir, "ledgers", f"{_safe(pid)}.json")
+                st_open = state["projects"].get(pid)
+                if st_open and st_open.get("absent"):
+                    for fact in [f for f in st_open["absent"] if f in project["facts"]]:
+                        del st_open["absent"][fact]                # seen again, whatever the status: start over
                 if project["status"] not in FINISHED:
                     summary["unfinished"].append(pid)
+                    if os.path.exists(ledger) and cairn_loci_writer._load_ledger(ledger)["facts"]:
+                        others = "\n".join(d or "" for f, d in project["facts"].items() if f not in ("origin", "goal"))
+                        why = restricted_reason(policy, project["title"], project["facts"].get("origin", ""),
+                                                project["facts"].get("goal", ""), others)
+                        if why and healthy:
+                            try:
+                                done = _retract_project(pid, ledger, resolve, labels_path,
+                                                        f"project became restricted ({why})"[:300], now)
+                                summary["projects"][pid] = {"result": "unfinished", "retracted": [{"why": "restricted", **done}]}
+                            except Exception as exc:
+                                summary["errors"].append(f"{pid}: retraction failed: {type(exc).__name__}: {exc}"[:400])
+                        elif why:
+                            summary["errors"].append(f"{pid}: restricted while open; retraction waits: {bad}")
                     continue
                 fp = _fingerprint(project, policy_hash)
                 prior = state["projects"].get(pid) or {}

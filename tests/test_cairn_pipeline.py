@@ -655,3 +655,79 @@ def test_a_project_left_with_no_facts_besides_origin_and_goal_is_not_trusted(box
         clock.t = t
         summary = go(box, loci, now=clock)
     assert loci.resolved == [] and summary["retract_blocked"] == {"p1": ["f001"]}
+
+
+class FlakyResolve(Loci):
+    def __init__(self):
+        super().__init__()
+        self.down = True
+
+    def resolve(self, **kw):
+        if self.down:
+            raise RuntimeError("loci timeout")
+        super().resolve(**kw)
+
+
+def test_a_retraction_that_loci_refused_is_finished_on_a_later_healthy_pass(box):
+    clock = Clock(0.0)
+    db, loci = _two_facts(box, clock)
+    tmp, work = box
+    flaky = FlakyResolve()
+    flaky.calls = loci.calls
+    _drop(db, "f002")
+    stored = _finding_of(loci, "cairn:p1/f002")
+    for t in (100.0, 2000.0):
+        clock.t = t
+        summary = go(box, flaky, now=clock)
+    assert summary["projects"]["p1"]["result"] == "error" and flaky.resolved == []
+    assert _ledger(work)["pending_resolve"] == [stored]
+    flaky.down = False
+    clock.t = 2100.0
+    go(box, flaky, now=clock)
+    assert [r["finding_id"] for r in flaky.resolved] == [stored] and _ledger(work)["pending_resolve"] == []
+
+
+def test_a_project_that_turns_restricted_while_reopened_is_still_retracted(box):
+    tmp, work = box
+    db = work / "cairn.sqlite"
+    make_db(db, [("p1", "benchmark", "completed", "g", "ordinary")])
+    loci = Loci()
+    go(box, loci)
+    _sql(db, "update projects set status='active', title='[private] benchmark'")
+    summary = go(box, loci)
+    assert summary["unfinished"] == ["p1"] and summary["errors"] == []
+    assert [r["finding_id"] for r in loci.resolved] == ["F1"]
+    assert summary["projects"]["p1"]["retracted"] == [{"why": "restricted", "facts": ["f001"], "findings": 1, "labels": 0}]
+
+
+def test_a_reopened_project_that_is_not_restricted_keeps_its_findings(box):
+    tmp, work = box
+    db = work / "cairn.sqlite"
+    make_db(db, [("p1", "benchmark", "completed", "g", "ordinary")])
+    loci = Loci()
+    go(box, loci)
+    _sql(db, "update projects set status='active'")
+    summary = go(box, loci)
+    assert summary["unfinished"] == ["p1"] and loci.resolved == [] and summary["errors"] == []
+
+
+def test_a_restricted_project_missing_from_the_database_is_an_error_not_a_retraction(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "a", "completed", "g", "x"), ("p2", "b", "completed", "g", "y")])
+    loci = Loci()
+    go(box, loci)
+    _sql(work / "cairn.sqlite", "delete from projects where id='p2'", "delete from facts where project_id='p2'")
+    summary = go(box, loci)
+    assert loci.resolved == [] and summary["errors"] == ["p2: in the ledgers but not in the database; nothing retracted"]
+
+
+def test_loci_being_down_is_reported_as_that_not_as_missing_projects(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "a", "completed", "g", "x")])
+    go(box, Loci())
+
+    def down():
+        raise RuntimeError("refused")
+
+    summary = go(box, Loci(), start=down)
+    assert summary["retraction_blocked_because"] == "Loci unreachable" and "projects_missing" not in summary
