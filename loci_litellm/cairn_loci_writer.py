@@ -181,7 +181,7 @@ def _check_grade(fact: str, grade: Any) -> dict:
         raise ValueError(f"grade quality for {fact!r} must be a number in [0, 1], got {str(quality)[:40]!r}")
     receipts = grade.get("receipt_ids")
     if tier == "tool_verified" and not (isinstance(receipts, list) and receipts
-                                        and all(isinstance(r, str) and r for r in receipts)):
+                                        and all(isinstance(r, str) and r and r == r.strip() for r in receipts)):
         raise ValueError(f"a tool_verified grade for {fact!r} needs receipt_ids (a list of audit receipt ids)")
     return {"tier": tier, "quality": float(quality), "receipt_ids": receipts if tier == "tool_verified" else None}
 
@@ -339,6 +339,8 @@ def run(
             summary["grades_stored"].append(fact_id)
             continue
         extra = {"receipt_ids": grade["receipt_ids"]} if grade["tier"] == "tool_verified" else {}
+        # Loci's store gate reads receipt_ids from the TOP of metadata, so cite them there too
+        top = {"receipt_ids": grade["receipt_ids"]} if grade["tier"] == "tool_verified" else {}
         ledger["inflight"][f"grade:{fact_id}"] = {"key": gkey, "prior": prior_grade["finding_id"] if prior_grade else None}
         save()
         grade_id = store(
@@ -347,7 +349,7 @@ def run(
             source=f"cairn-grade:{project}/{fact_id}", authored_by="cairn-writer",
             evidence_provenance_tier=grade["tier"], derived_from=[stored[fact_id]["finding_id"]],
             numeric_confidence=grade["quality"], tags=f"cairn,{project},grade",
-            metadata={"cairn_grade": {"project_id": project, "fact_id": fact_id, "idempotency_key": gkey, **extra}},
+            metadata={**top, "cairn_grade": {"project_id": project, "fact_id": fact_id, "idempotency_key": gkey, **extra}},
         )
         ledger["grades"][fact_id] = {"key": gkey, "finding_id": grade_id, "fact_key": stored[fact_id]["key"]}
         del ledger["inflight"][f"grade:{fact_id}"]
@@ -404,6 +406,7 @@ def main(argv: Optional[list] = None) -> int:
         store, resolve, find = client.store, client.resolve, (lambda key: client.find_by_key(INVESTIGATION_ID, key))
         start = lambda: client.start(INVESTIGATION_ID, "Cairn trial facts",
                                      "Facts from Cairn runs, stored model_asserted; grades are separate findings.")
+        receipt_ok = lambda receipt: client.receipt_evidence(INVESTIGATION_ID, receipt)
     print(json.dumps(run(args.db, args.project, args.manifest, args.ledger, store, resolve=resolve, grades=grades,
                          dry_run=args.dry_run, run_info=run_info, find=find, start=start, receipt_ok=receipt_ok), indent=1))
     return 0

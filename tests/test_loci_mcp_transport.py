@@ -180,3 +180,42 @@ def test_find_by_key_returns_the_finding_id_for_a_fact_or_a_grade_key_and_none_o
 
     client, _ = make(handler)
     assert (client.find_by_key("i", "k1"), client.find_by_key("i", "k2"), client.find_by_key("i", "zz")) == ("A", "B", None)
+
+
+def _lookup_server(receipts):
+    def handler(body, request):
+        if body.get("method") == "initialize":
+            return rpc(body, {}, **{"mcp-session-id": "S1"})
+        if body.get("method") == "notifications/initialized":
+            return httpx.Response(202)
+        assert body["params"]["name"] == "audit_receipt_lookup"
+        args = body["params"]["arguments"]
+        assert json.loads(args["receipt_ids"]) == ["r1"] and args["investigation_id"] == "cairn-trials"
+        return rpc(body, tool_text({"receipts": receipts}))
+    return handler
+
+
+def test_receipt_evidence_is_true_only_for_a_receipt_loci_accepts_as_evidence():
+    client, _ = make(_lookup_server({"r1": {"recorded": True, "evidence": True}}))
+    assert client.receipt_evidence("cairn-trials", "r1") is True
+    client, _ = make(_lookup_server({"r1": {"recorded": True, "evidence": False}}))
+    assert client.receipt_evidence("cairn-trials", "r1") is False
+    client, _ = make(_lookup_server({"r1": {"recorded": False, "evidence": False}}))
+    assert client.receipt_evidence("cairn-trials", "r1") is False
+
+
+def test_receipt_evidence_raises_when_loci_gives_no_answer_for_the_id_or_has_no_such_tool():
+    client, _ = make(_lookup_server({}))
+    with pytest.raises(LociError, match="gave no answer for r1"):
+        client.receipt_evidence("cairn-trials", "r1")
+
+    def old_loci(body, request):
+        if body.get("method") == "initialize":
+            return rpc(body, {}, **{"mcp-session-id": "S1"})
+        if body.get("method") == "notifications/initialized":
+            return httpx.Response(202)
+        return rpc(body, tool_text({"error": "Unknown tool: audit_receipt_lookup"}))
+
+    client, _ = make(old_loci)
+    with pytest.raises(LociError, match="Unknown tool"):
+        client.receipt_evidence("cairn-trials", "r1")
