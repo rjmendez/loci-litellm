@@ -32,7 +32,8 @@ __all__ = ["PlanError", "load_plan", "execute", "promote", "main"]
 
 
 class PlanError(ValueError):
-    """The plan is not safe to execute; nothing was written."""
+    """The plan is not safe to execute. A plan that fails check_plan writes nothing; a content change found mid-run
+    (a stored key whose content changed) stops the run after the earlier stores have landed."""
 
 
 def load_plan(path: str) -> dict:
@@ -78,6 +79,8 @@ def check_plan(plan: Any) -> str:
         seen.add(key)
         if any(not _PLACEHOLDER.match(str(ref)) for ref in args.get("derived_from") or []):
             raise PlanError(f"{key}: derived_from may only hold <finding id of KEY> placeholders")
+        if args.get("evidence_provenance_tier") == "deterministic_derived" and len(args.get("derived_from") or []) != 1:
+            raise PlanError(f"{key}: a grade must cite exactly one claim")
     return inv
 
 

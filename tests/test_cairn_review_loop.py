@@ -149,6 +149,9 @@ def test_grade_with_unstored_claim_is_refused(tmp_path):
     (lambda p: p["calls"][1].update(tool="memory_promote"), "unexpected tool"),
     (lambda p: p["calls"][2]["args"].update(derived_from=["some-trusted-finding"]), "only hold <finding id of KEY>"),
     (lambda p: p["calls"][1].pop("args"), "every call needs an args object"),
+    (lambda p: p["calls"][2]["args"].update(derived_from=["<finding id of run:0:abc0>", "<finding id of run:1:abc1>"]),
+     "a grade must cite exactly one claim"),
+    (lambda p: p["calls"][2]["args"].pop("derived_from"), "a grade must cite exactly one claim"),
 ])
 def test_bad_plan_is_refused_before_any_write(tmp_path, mutate, match):
     plan = make_plan()
