@@ -129,6 +129,7 @@ def _load_ledger(path: str) -> dict:
 
 
 def _save_ledger(path: str, ledger: dict) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as handle:
         json.dump(ledger, handle, sort_keys=True)
@@ -168,13 +169,15 @@ def _check_grade(fact: str, grade: Any) -> dict:
 def run(
     db_path: str, project: str, manifest_path: str, ledger_path: str, store: Callable[..., Any], *,
     resolve: Optional[Callable[..., Any]] = None, grades: Optional[dict] = None, dry_run: bool = False,
-    run_info: Optional[dict] = None,
+    run_info: Optional[dict] = None, allow: bool = False,
 ) -> dict:
     """Store the project's facts. `store(**kwargs)` returns the new Loci finding id; `resolve(investigation_id=...,
     finding_id=..., resolution="superseded")` retires an old one and is required when a fact changed since the
-    last run. `grades` is {fact: {"tier": ..., "quality": 0..1, "receipt_ids": [...]}}."""
-    manifest = _load_json(manifest_path, {})
-    if not (isinstance(manifest, dict) and manifest.get("project") == project and manifest.get("shareable") is True):
+    last run. `allow=True` is the caller's own shareable decision (cairn_pipeline's policy); without it the
+    manifest must say so. `grades` is {fact: {"tier": ..., "quality": 0..1, "receipt_ids": [...]}}."""
+    manifest = _load_json(manifest_path, {}) if manifest_path else {}
+    if not allow and not (isinstance(manifest, dict) and manifest.get("project") == project
+                          and manifest.get("shareable") is True):
         raise RestrictedRun(f"{project} is not marked shareable in {manifest_path}; nothing written")
     checked = {fact: _check_grade(fact, grade) for fact, grade in (grades or {}).items()}
     info = dict(run_info or {})

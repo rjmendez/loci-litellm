@@ -323,3 +323,10 @@ def test_the_cli_writes_through_the_bound_loci_client_and_passes_grades_and_run_
     assert started == ["cairn-trials"] and summary["stored"] == ["f1", "f2"] and summary["grades_stored"] == ["f1"]
     assert rec.calls[0]["metadata"]["cairn"]["worker_image"] == "cairn-worker-slim:0.3"
     assert rec.calls[2]["numeric_confidence"] == 0.5
+
+
+def test_the_ledger_folder_is_created_when_it_does_not_exist(env):
+    tmp, db, manifest, _ = env
+    deep = str(tmp / "ledgers" / "nested" / "l.json")
+    w.run(db, "p", manifest, deep, Recorder().store)
+    assert json.loads((tmp / "ledgers" / "nested" / "l.json").read_text())["facts"].keys() == {"f1", "f2"}

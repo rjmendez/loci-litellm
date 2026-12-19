@@ -1,0 +1,256 @@
+"""The automatic Cairn pipeline: finished projects reach Loci and the router without a per-run opt-in, restricted
+ones never do, and one failure does not stop the others."""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import time
+
+import pytest
+
+from loci_litellm import cairn_pipeline as pl
+from loci_litellm.colony_router import session_hash
+
+UUID_I1 = "11111111-1111-1111-1111-111111111111"
+
+
+class Loci:
+    def __init__(self):
+        self.calls, self.resolved, self.fail_on = [], [], None
+
+    def store(self, **kw):
+        if self.fail_on and self.fail_on in kw["source"]:
+            raise RuntimeError("loci down")
+        self.calls.append(kw)
+        return f"F{len(self.calls)}"
+
+    def resolve(self, **kw):
+        self.resolved.append(kw)
+
+
+def make_db(path, projects):
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        create table projects (id text, title text, status text);
+        create table facts (id text, project_id text, description text);
+        create table intents (id text, project_id text, to_fact_id text, creator text, worker text);
+        create table intent_sources (intent_id text, project_id text, fact_id text);
+    """)
+    for pid, title, status, goal, fact in projects:
+        conn.execute("insert into projects values (?,?,?)", (pid, title, status))
+        conn.executemany("insert into facts values (?,?,?)", [(pid and "origin", pid, "context"), ("goal", pid, goal), ("f001", pid, fact)])
+        conn.execute("insert into intents values ('i001', ?, 'f001', 'worker', 'cc-explore')", (pid,))
+        conn.execute("insert into intent_sources values ('i001', ?, 'origin')", (pid,))
+    conn.commit()
+    conn.close()
+
+
+@pytest.fixture
+def box(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    return tmp_path, work
+
+
+def go(box, loci, policy=None, **kw):
+    tmp, work = box
+    return pl.run_pipeline(str(work), str(tmp / "learn"), store=loci.store, resolve=loci.resolve, policy=policy, **kw)
+
+
+def test_a_finished_project_is_written_with_no_manifest_and_an_active_one_waits(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "audit loops", "completed", "find gaps", "gap A"),
+                                     ("p2", "still running", "active", "find more", "gap B")])
+    loci = Loci()
+    summary = go(box, loci)
+    assert [c["source"] for c in loci.calls] == ["cairn:p1/f001"]
+    assert summary["projects"]["p1"]["result"] == "written" and summary["unfinished"] == ["p2"]
+    assert summary["errors"] == []
+
+
+def test_a_restricted_project_is_never_written_and_the_denial_is_recorded(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p4", "P4: 43,711 findings", "completed", "reason over them", "secret thing"),
+                                     ("p5", "marked", "completed", "this run is RESTRICTED", "x"),
+                                     ("p6", "open", "completed", "audit public code", "fine")])
+    loci = Loci()
+    summary = go(box, loci)
+    assert [c["source"] for c in loci.calls] == ["cairn:p6/f001"]
+    assert summary["projects"]["p4"] == {"result": "denied", "reason": "matches restricted pattern '43[,.]?711'"}
+    assert summary["projects"]["p5"]["result"] == "denied"
+    status = json.loads((work / "pipeline_status.json").read_text())
+    assert status["projects"]["p4"]["result"] == "denied"                       # not silent
+
+
+def test_an_unchanged_project_is_not_written_again_and_a_changed_one_supersedes(box):
+    tmp, work = box
+    db = work / "cairn.sqlite"
+    make_db(db, [("p1", "t", "completed", "g", "gap A")])
+    loci = Loci()
+    go(box, loci)
+    assert go(box, loci)["projects"]["p1"] == {"result": "unchanged", "was": "written"}
+    assert len(loci.calls) == 1
+    conn = sqlite3.connect(db)
+    conn.execute("update facts set description='gap A2' where id='f001'")
+    conn.commit()
+    conn.close()
+    go(box, loci)
+    assert [c["text"] for c in loci.calls] == ["gap A", "gap A2"]
+    assert [r["finding_id"] for r in loci.resolved] == ["F1"]
+
+
+def test_a_grader_grades_the_fact_and_labels_follow_when_the_session_map_exists(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "shadow row fields", "completed", "name the fields", "ans")])
+    (work / "sessions").mkdir()
+    (work / "sessions" / "p1.txt").write_text(f"{UUID_I1} i001\n")
+    learn = tmp / "learn"
+    learn.mkdir()
+    (learn / "shadow_rows.jsonl").write_text("\n".join([
+        json.dumps({"kind": "decision", "decision_id": "d1", "session_hash": session_hash(UUID_I1), "task_class": "explore", "tier": "medium"}),
+        json.dumps({"kind": "outcome", "decision_id": "d1", "arm": "arm-a", "ok": True})]) + "\n")
+    asked = []
+
+    def fake_run(argv, **kw):
+        asked.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"facts": {
+            "f001": {"tier": "deterministic_derived", "quality": 0.75}}}), stderr="")
+
+    policy = pl.load_policy(None)
+    policy["graders"] = [{"name": "key", "match": "shadow row", "argv": ["grade", "{db}", "{project}"]}]
+    summary = go(box, Loci(), policy=policy, run_cmd=fake_run)
+    entry = summary["projects"]["p1"]
+    assert asked == [["grade", str(work / "cairn.sqlite"), "p1"]]
+    assert (entry["grades_stored"], entry["labels_new"], entry["ungraded"]) == (1, 1, [])
+    label = json.loads((learn / "labels.jsonl").read_text().splitlines()[0])
+    assert (label["arm"], label["quality"], label["attested"]) == ("arm-a", 0.75, False)
+
+
+def test_a_failing_grader_leaves_facts_ungraded_and_the_project_is_still_written(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "shadow row fields", "completed", "name the fields", "ans")])
+
+    def broken(argv, **kw):
+        return subprocess.CompletedProcess(argv, 3, stdout="", stderr="boom")
+
+    policy = pl.load_policy(None)
+    policy["graders"] = [{"name": "key", "match": "shadow row", "argv": ["grade"]}]
+    loci = Loci()
+    entry = go(box, loci, policy=policy, run_cmd=broken)["projects"]["p1"]
+    assert entry["result"] == "written" and entry["ungraded"] == ["f001"]
+    assert entry["grader_warnings"] == ["grader key: RuntimeError('grader key exited 3: boom')"]
+    assert len(loci.calls) == 1
+
+
+def test_one_projects_failure_is_recorded_the_other_is_written_and_the_retry_does_not_duplicate(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "a", "completed", "g", "one"), ("p2", "b", "completed", "g", "two")])
+    loci = Loci()
+    loci.fail_on = "cairn:p1/"
+    summary = go(box, loci)
+    assert summary["projects"]["p1"]["result"] == "error" and "loci down" in summary["projects"]["p1"]["error"]
+    assert summary["projects"]["p2"]["result"] == "written" and len(summary["errors"]) == 1
+    loci.fail_on = None
+    again = go(box, loci)
+    assert again["projects"]["p1"]["result"] == "written" and again["projects"]["p2"]["result"] == "unchanged"
+    assert sorted(c["source"] for c in loci.calls) == ["cairn:p1/f001", "cairn:p2/f001"]
+
+
+def test_loci_unreachable_writes_nothing_and_reports_it(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "a", "completed", "g", "one")])
+    loci = Loci()
+
+    def down():
+        raise ConnectionError("no route")
+
+    summary = go(box, loci, start=down)
+    assert loci.calls == [] and summary["errors"] == ["Loci unreachable: ConnectionError('no route')"]
+    assert go(box, loci, start=lambda: None)["projects"]["p1"]["result"] == "written"      # retried next pass
+
+
+def test_a_held_lock_skips_the_pass_and_a_stale_one_is_taken_over(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "a", "completed", "g", "one")])
+    lock = work / "pipeline.lock"
+    lock.write_text("123")
+    with pytest.raises(pl.Locked):
+        go(box, Loci())
+    old = time.time() - pl.LOCK_STALE_S - 10
+    os.utime(lock, (old, old))
+    loci = Loci()
+    go(box, loci)
+    assert len(loci.calls) == 1 and not lock.exists()
+
+
+def test_the_collector_runs_first_and_its_failure_or_a_missing_database_is_reported(box):
+    tmp, work = box
+    ran = []
+
+    def collector(argv, **kw):
+        ran.append(argv)
+        return subprocess.CompletedProcess(argv, 5, stdout="", stderr="wsl down")
+
+    summary = go(box, Loci(), run_cmd=collector, collect_cmd=["collect"])
+    assert ran == [["collect"]] and summary["collected"] is False
+    assert summary["errors"] == ["collector exited 5: wsl down", f"no Cairn database at {work / 'cairn.sqlite'}"]
+
+
+def test_a_policy_with_an_unknown_key_or_a_bad_pattern_is_refused(tmp_path):
+    bad = tmp_path / "p.json"
+    bad.write_text(json.dumps({"restricted_pattern": []}))
+    with pytest.raises(ValueError, match="unknown key"):
+        pl.load_policy(str(bad))
+    bad.write_text(json.dumps({"restricted_patterns": ["("]}))
+    with pytest.raises(Exception, match="missing"):
+        pl.load_policy(str(bad))
+    good = tmp_path / "g.json"
+    good.write_text(json.dumps({"restricted_patterns": ["firmware-x"]}))
+    assert pl.load_policy(str(good))["restricted_patterns"] == ["firmware-x"]
+    assert pl.restricted_reason(pl.load_policy(str(good)), "t", "origin firmware-x", "") == "matches restricted pattern 'firmware-x'"
+
+
+def test_main_returns_one_on_errors_zero_when_clean_and_zero_when_locked(box, monkeypatch, capsys):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "a", "completed", "g", "one")])
+    loci = Loci()
+
+    class Fake:
+        def __init__(self, url):
+            self.store, self.resolve = loci.store, loci.resolve
+
+        def start(self, *a):
+            return None
+
+    import loci_litellm.loci_mcp_transport as transport
+    monkeypatch.setattr(transport, "LociMcp", Fake)
+    argv = ["--workdir", str(work), "--learn-dir", str(tmp / "learn")]
+    assert pl.main(argv) == 0 and len(loci.calls) == 1
+    loci.fail_on = "cairn:"
+    conn = sqlite3.connect(work / "cairn.sqlite")
+    conn.execute("update facts set description='changed' where id='f001'")
+    conn.commit()
+    conn.close()
+    assert pl.main(argv) == 1
+    (work / "pipeline.lock").write_text("1")
+    assert pl.main(argv) == 0 and json.loads(capsys.readouterr().out.splitlines()[-1])["skipped"]
+
+
+def test_a_policy_change_reprocesses_finished_projects(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "shadow row fields", "completed", "name the fields", "ans")])
+    loci = Loci()
+    go(box, loci)
+    assert len(loci.calls) == 1
+
+    def grader(argv, **kw):
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"facts": {
+            "f001": {"tier": "human_authored", "quality": 1.0}}}), stderr="")
+
+    policy = pl.load_policy(None)
+    policy["graders"] = [{"name": "key", "match": "shadow row", "argv": ["grade"]}]
+    entry = go(box, loci, policy=policy, run_cmd=grader)["projects"]["p1"]
+    assert entry["result"] == "written" and entry["grades_stored"] == 1
+    assert [c["evidence_provenance_tier"] for c in loci.calls] == ["model_asserted", "human_authored"]
