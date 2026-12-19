@@ -45,7 +45,7 @@ from loci_litellm.cairn_loci_writer import GRADE_TIERS, INVESTIGATION_ID
 FINISHED = ("completed", "stopped")
 LOCK_STALE_S = 3600
 DEFAULT_POLICY: dict = {
-    "restricted_patterns": [r"43[,.]?711", r"problem\s*4\b", r"\brestricted\b", r"\[private\]"],
+    "restricted_patterns": [r"43[\s,._]?711", r"problem[\s_\-#]*(4|four)\b", r"\brestricted\b", r"\[private\]"],
     "graders": [],
     "label_unattested": True,
     "run_info": {},
@@ -82,8 +82,8 @@ def load_policy(path: Optional[str]) -> dict:
     return policy
 
 
-def restricted_reason(policy: dict, title: str, origin: str, goal: str) -> Optional[str]:
-    text = "\n".join([title or "", origin or "", goal or ""])
+def restricted_reason(policy: dict, title: str, origin: str, goal: str, other: str = "") -> Optional[str]:
+    text = "\n".join([title or "", origin or "", goal or "", other or ""])
     for pattern in policy["restricted_patterns"]:
         if re.search(pattern, text, re.IGNORECASE):
             return f"matches restricted pattern {pattern!r}"
@@ -103,7 +103,7 @@ def _read_projects(db_path: str) -> list:
 
 
 def _fingerprint(project: dict, policy_hash: str) -> str:
-    body = [project["status"], policy_hash] + [f"{fid}:{_sha(desc or '')}" for fid, desc in sorted(project["facts"].items())]
+    body = [project["status"], policy_hash, project["title"]] + [f"{fid}:{_sha(desc or '')}" for fid, desc in sorted(project["facts"].items())]
     return _sha("\n".join(body))
 
 
@@ -135,9 +135,27 @@ def _grades_for(project: dict, policy: dict, db_path: str, run_cmd: Callable[...
             continue
         for fact, grade in result.items():
             if fact in project["facts"] and fact not in ("origin", "goal") and isinstance(grade, dict) \
-                    and grade.get("tier") in GRADE_TIERS:
+                    and grade.get("tier") in ("deterministic_derived", "tool_verified"):
+                q = grade.get("quality")
+                if isinstance(q, bool) or not isinstance(q, (int, float)) or not 0.0 <= q <= 1.0:
+                    warnings.append(f"grader {grader['name']}: bad quality for {fact}")
+                    continue
+                if grade["tier"] == "tool_verified" and not (isinstance(grade.get("receipt_ids"), list) and grade["receipt_ids"]):
+                    warnings.append(f"grader {grader['name']}: tool_verified for {fact} needs receipt_ids")
+                    continue
                 graded[fact] = grade
     return graded, warnings
+
+
+def _safe(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", name).lstrip(".") or "_"
+
+
+def _touch(path: str) -> None:
+    try:
+        os.utime(path, None)
+    except OSError:
+        pass
 
 
 class _Lock:
@@ -156,7 +174,12 @@ class _Lock:
                     continue
                 if age < LOCK_STALE_S:
                     raise Locked(f"another pass holds {self.path}")
-                os.remove(self.path)                               # stale: the holder died
+                grave = f"{self.path}.stale.{os.getpid()}"
+                try:
+                    os.replace(self.path, grave)                   # atomic: only one taker wins the rename
+                    os.remove(grave)
+                except OSError:
+                    pass
                 continue
             with os.fdopen(fd, "w") as handle:
                 handle.write(str(os.getpid()))
@@ -165,7 +188,10 @@ class _Lock:
 
     def __exit__(self, *exc: Any) -> None:
         try:
-            os.remove(self.path)
+            with open(self.path) as handle:
+                mine = handle.read().strip() == str(os.getpid())
+            if mine:
+                os.remove(self.path)
         except OSError:
             pass
 
@@ -204,7 +230,8 @@ def run_pipeline(
     policy_hash = _sha(json.dumps(policy, sort_keys=True))
     os.makedirs(workdir, exist_ok=True)
     summary: dict = {"at": now(), "collected": None, "projects": {}, "errors": [], "unfinished": []}
-    with _Lock(os.path.join(workdir, "pipeline.lock"), now):
+    lock_path = os.path.join(workdir, "pipeline.lock")
+    with _Lock(lock_path, now):
         if collect_cmd:
             try:
                 done = run_cmd(collect_cmd, capture_output=True, text=True, encoding="utf-8", timeout=900)
@@ -240,17 +267,22 @@ def run_pipeline(
                 entry: dict = {"result": None}
                 summary["projects"][pid] = entry
                 try:
+                    others = "\n".join(d or "" for f, d in project["facts"].items() if f not in ("origin", "goal"))
                     reason = restricted_reason(policy, project["title"], project["facts"].get("origin", ""),
-                                               project["facts"].get("goal", ""))
+                                               project["facts"].get("goal", ""), others)
                     if reason:
                         entry.update(result="denied", reason=reason)
+                        ledger = os.path.join(workdir, "ledgers", f"{_safe(pid)}.json")
+                        if os.path.exists(ledger):
+                            entry["warning"] = f"findings written before this denial remain in Loci ({ledger}); retract them"
+                            summary["errors"].append(f"{pid}: denied after earlier write; retract findings")
                     else:
                         graded, warnings = _grades_for(project, policy, db, run_cmd)
                         entry["grader_warnings"] = warnings
-                        sessions = os.path.join(workdir, "sessions", f"{pid}.txt")
+                        sessions = os.path.join(workdir, "sessions", f"{_safe(pid)}.txt")
                         info = {**policy["run_info"], "cairn_project_title": project["title"]}
                         wrote = cairn_loci_writer.run(
-                            db, pid, None, os.path.join(workdir, "ledgers", f"{pid}.json"), store, resolve=resolve,
+                            db, pid, None, os.path.join(workdir, "ledgers", f"{_safe(pid)}.json"), store, resolve=resolve,
                             grades=graded, run_info=info, allow=True)
                         entry.update(result="written", facts_stored=len(wrote["stored"]),
                                      facts_existing=len(wrote["existing"]), grades_stored=len(wrote["grades_stored"]),
@@ -265,7 +297,10 @@ def run_pipeline(
                             entry["labels_regrade_ignored"] = len(labelled["labels_regrade_ignored"])
                         elif graded:
                             entry["labels"] = "no session map yet"
+                    _touch(lock_path)
                     state["projects"][pid] = {"fingerprint": fp, "result": entry["result"], "at": now()}
+                    if entry["result"] == "written" and entry.get("grader_warnings"):
+                        state["projects"][pid]["result"] = "written_no_grade"   # grader failed: retried next pass
                     if entry["result"] == "written" and entry.get("labels") == "no session map yet":
                         state["projects"][pid]["result"] = "written_no_labels"   # retried next pass
                 except Exception as exc:                            # one project never stops the others

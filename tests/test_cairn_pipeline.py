@@ -78,7 +78,7 @@ def test_a_restricted_project_is_never_written_and_the_denial_is_recorded(box):
     loci = Loci()
     summary = go(box, loci)
     assert [c["source"] for c in loci.calls] == ["cairn:p6/f001"]
-    assert summary["projects"]["p4"] == {"result": "denied", "reason": "matches restricted pattern '43[,.]?711'"}
+    assert summary["projects"]["p4"] == {"result": "denied", "reason": f"matches restricted pattern {pl.DEFAULT_POLICY['restricted_patterns'][0]!r}"}
     assert summary["projects"]["p5"]["result"] == "denied"
     status = json.loads((work / "pipeline_status.json").read_text())
     assert status["projects"]["p4"]["result"] == "denied"                       # not silent
@@ -247,10 +247,77 @@ def test_a_policy_change_reprocesses_finished_projects(box):
 
     def grader(argv, **kw):
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"facts": {
-            "f001": {"tier": "human_authored", "quality": 1.0}}}), stderr="")
+            "f001": {"tier": "deterministic_derived", "quality": 1.0}}}), stderr="")
 
     policy = pl.load_policy(None)
     policy["graders"] = [{"name": "key", "match": "shadow row", "argv": ["grade"]}]
     entry = go(box, loci, policy=policy, run_cmd=grader)["projects"]["p1"]
     assert entry["result"] == "written" and entry["grades_stored"] == 1
-    assert [c["evidence_provenance_tier"] for c in loci.calls] == ["model_asserted", "human_authored"]
+    assert [c["evidence_provenance_tier"] for c in loci.calls] == ["model_asserted", "deterministic_derived"]
+
+
+def _graded_policy():
+    policy = pl.load_policy(None)
+    policy["graders"] = [{"name": "key", "match": "shadow row", "argv": ["grade"]}]
+    return policy
+
+
+def _grader_says(facts):
+    return lambda argv, **kw: subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"facts": facts}), stderr="")
+
+
+def test_a_grader_that_failed_once_is_retried_on_the_next_pass(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "shadow row fields", "completed", "name the fields", "ans")])
+    policy = _graded_policy()
+    go(box, Loci(), policy=policy, run_cmd=lambda argv, **kw: subprocess.CompletedProcess(argv, 3, stdout="", stderr="x"))
+    ok = _grader_says({"f001": {"tier": "deterministic_derived", "quality": 1.0}})
+    entry = go(box, Loci(), policy=policy, run_cmd=ok)["projects"]["p1"]
+    assert (entry["result"], entry["grades_stored"], entry["ungraded"]) == ("written", 1, [])
+    again, loci = go(box, Loci(), policy=policy, run_cmd=ok)["projects"]["p1"], Loci()
+    assert (again["facts_stored"], again["grades_stored"]) == (0, 0)      # no session map yet: retried, never duplicated
+
+
+def test_restricted_text_in_a_fact_denies_the_project_and_variant_spellings_match(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "benchmark", "completed", "g", "over 43 711 records"),
+                                     ("p2", "benchmark", "completed", "g", "problem-4 answer"),
+                                     ("p3", "benchmark", "completed", "g", "ordinary result")])
+    loci = Loci()
+    summary = go(box, loci)
+    assert [summary["projects"][p]["result"] for p in ("p1", "p2", "p3")] == ["denied", "denied", "written"]
+    assert [c["source"] for c in loci.calls] == ["cairn:p3/f001"]
+
+
+def test_a_title_change_reprocesses_and_a_denial_after_a_write_is_reported(box):
+    tmp, work = box
+    db = work / "cairn.sqlite"
+    make_db(db, [("p1", "benchmark", "completed", "g", "ordinary")])
+    loci = Loci()
+    assert go(box, loci)["projects"]["p1"]["result"] == "written"
+    conn = sqlite3.connect(db)
+    conn.execute("update projects set title='[private] benchmark'")
+    conn.commit()
+    conn.close()
+    summary = go(box, loci)
+    assert summary["projects"]["p1"]["result"] == "denied"
+    assert "retract" in summary["projects"]["p1"]["warning"] and len(summary["errors"]) == 1
+
+
+def test_a_bad_grader_answer_is_ignored_not_fatal(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "shadow row fields", "completed", "g", "ans")])
+    entry = go(box, Loci(), policy=_graded_policy(),
+               run_cmd=_grader_says({"f001": {"tier": "human_authored", "quality": 1.0}}))["projects"]["p1"]
+    assert entry["result"] == "written" and entry["ungraded"] == ["f001"]
+    (work / "pipeline_state.json").unlink()
+    entry = go(box, Loci(), policy=_graded_policy(),
+               run_cmd=_grader_says({"f001": {"tier": "deterministic_derived", "quality": 2}}))["projects"]["p1"]
+    assert entry["result"] == "written" and entry["ungraded"] == ["f001"] and "bad quality" in entry["grader_warnings"][0]
+
+
+def test_a_lock_is_only_removed_by_its_owner(box):
+    tmp, work = box
+    with pl._Lock(str(work / "pipeline.lock"), time.time):
+        (work / "pipeline.lock").write_text("not-my-pid")
+    assert (work / "pipeline.lock").read_text() == "not-my-pid"

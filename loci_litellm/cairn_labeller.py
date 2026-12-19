@@ -35,6 +35,7 @@ import sqlite3
 import sys
 import time
 from typing import Iterable, Optional
+from urllib.parse import quote
 
 from loci_litellm.colony_router import DEFAULT_SALT, LABELS_FILE, ROWS_FILE, session_hash
 from loci_litellm.fileutil import append_line
@@ -87,7 +88,7 @@ def load_sessions(path: str, salt: str = DEFAULT_SALT) -> dict:
 
 def intent_facts(db_path: str, project: str) -> dict:
     """{intent id: fact id it concluded}; open intents (no to_fact_id) are left out."""
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn = sqlite3.connect("file:" + quote(os.path.abspath(db_path).replace("\\", "/")) + "?mode=ro", uri=True)
     try:
         rows = conn.execute("select id, to_fact_id from intents where project_id=?", (project,)).fetchall()
     finally:
