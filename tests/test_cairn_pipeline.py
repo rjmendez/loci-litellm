@@ -208,7 +208,7 @@ def test_a_policy_with_an_unknown_key_or_a_bad_pattern_is_refused(tmp_path):
         pl.load_policy(str(bad))
     good = tmp_path / "g.json"
     good.write_text(json.dumps({"restricted_patterns": ["firmware-x"]}))
-    assert pl.load_policy(str(good))["restricted_patterns"] == ["firmware-x"]
+    assert pl.load_policy(str(good))["restricted_patterns"] == pl.DEFAULT_POLICY["restricted_patterns"] + ["firmware-x"]
     assert pl.restricted_reason(pl.load_policy(str(good)), "t", "origin firmware-x", "") == "matches restricted pattern 'firmware-x'"
 
 
@@ -346,3 +346,58 @@ def test_a_store_that_landed_before_a_crash_is_adopted_through_the_pipeline_find
     assert first["projects"]["p1"]["result"] == "error"
     again = pl.run_pipeline(str(work), str(tmp / "learn"), store=loci.store, resolve=loci.resolve, find=landed.get)
     assert again["projects"]["p1"]["result"] == "written" and len(loci.calls) == 1
+
+
+def test_a_policy_adds_restricted_patterns_and_never_removes_the_built_in_ones(tmp_path):
+    f = tmp_path / "p.json"
+    f.write_text(json.dumps({"restricted_patterns": ["customerX"]}))
+    patterns = pl.load_policy(str(f))["restricted_patterns"]
+    assert patterns[:4] == pl.DEFAULT_POLICY["restricted_patterns"] and patterns[4:] == ["customerX"]
+    f.write_text(json.dumps({"restricted_patterns": []}))
+    assert pl.load_policy(str(f))["restricted_patterns"] == pl.DEFAULT_POLICY["restricted_patterns"]
+    f.write_text(json.dumps({"label_unattested": "false"}))
+    with pytest.raises(ValueError, match="label_unattested"):
+        pl.load_policy(str(f))
+
+
+def test_a_restricted_fact_that_appears_between_the_check_and_the_write_is_refused(box, monkeypatch):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "audit", "completed", "g", "ordinary")])
+    loci = Loci()
+    real = pl.cairn_loci_writer.load_facts
+
+    def swapped(db, project):
+        facts = real(db, project)
+        facts[0]["description"] = "this is the 43,711 findings"
+        return facts
+
+    monkeypatch.setattr(pl.cairn_loci_writer, "load_facts", swapped)
+    entry = go(box, loci)["projects"]["p1"]
+    assert entry["result"] == "error" and "restricted" in entry["error"] and loci.calls == []
+
+
+def test_a_denial_after_an_earlier_write_keeps_being_reported_every_pass(box):
+    tmp, work = box
+    db = work / "cairn.sqlite"
+    make_db(db, [("p1", "benchmark", "completed", "g", "ordinary")])
+    loci = Loci()
+    go(box, loci)
+    conn = sqlite3.connect(db)
+    conn.execute("update facts set description='the 43,711 findings' where id='f001'")
+    conn.commit()
+    conn.close()
+    assert go(box, loci)["projects"]["p1"]["result"] == "denied"
+    third = go(box, loci)
+    assert third["projects"]["p1"]["result"] == "unchanged" and third["errors"] == [
+        "p1: denied after earlier write; retract findings"]
+
+
+def test_a_corrupt_state_file_writes_an_error_status_instead_of_leaving_a_clean_one(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "a", "completed", "g", "x")])
+    go(box, Loci())
+    (work / "pipeline_state.json").write_text("{not json")
+    with pytest.raises(ValueError, match="not valid JSON"):
+        go(box, Loci())
+    status = json.loads((work / "pipeline_status.json").read_text())
+    assert status["errors"] and "cannot read state" in status["errors"][0]

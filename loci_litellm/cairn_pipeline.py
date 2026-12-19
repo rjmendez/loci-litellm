@@ -18,7 +18,7 @@ A failure in one project is recorded and never stops the others; the next pass r
 when any project failed or Loci was unreachable. State, a log line per pass and the last status are under the
 workdir. Only one pass runs at a time (an OS file lock that dies with its holder).
 
-Policy file (JSON, every key optional; these are the defaults):
+Policy file (JSON, every key optional; `restricted_patterns` ADDS to these built-in patterns, never replaces them):
   {"restricted_patterns": ["43[,.]?711", "problem\\s*4\\b", "\\brestricted\\b", "\\[private\\]"],
    "graders": [{"name": "c-fields", "match": "regex over title+goal", "argv": ["python", "grade.py", "{db}", "{project}"],
                 "timeout": 120}],            # stdout: {"facts": {"f001": {"tier": "deterministic_derived", "quality": 1.0}}}
@@ -71,7 +71,18 @@ def load_policy(path: Optional[str]) -> dict:
         unknown = set(user) - set(policy)
         if unknown:
             raise ValueError(f"policy {path} has unknown key(s) {sorted(unknown)}")
+        extra = user.pop("restricted_patterns", None)
         policy.update(user)
+        if extra is not None:
+            if not isinstance(extra, list) or not all(isinstance(p, str) for p in extra):
+                raise ValueError(f"policy {path}: restricted_patterns must be a list of regex strings")
+            # a policy ADDS to the built-in patterns; it can never switch them off
+            policy["restricted_patterns"] = list(DEFAULT_POLICY["restricted_patterns"]) + [
+                p for p in extra if p not in DEFAULT_POLICY["restricted_patterns"]]
+        if not isinstance(policy["label_unattested"], bool):
+            raise ValueError(f"policy {path}: label_unattested must be true or false")
+        if not isinstance(policy["run_info"], dict) or not isinstance(policy["graders"], list):
+            raise ValueError(f"policy {path}: run_info must be an object and graders a list")
     for pattern in policy["restricted_patterns"]:
         re.compile(pattern)
     for grader in policy["graders"]:
@@ -237,11 +248,16 @@ def run_pipeline(
                 summary["errors"].append(f"collector failed: {exc!r}"[:300])
         db = db_path or os.path.join(workdir, "cairn.sqlite")
         state_path = os.path.join(workdir, "pipeline_state.json")
-        state = _load_state(state_path)
-        if not os.path.exists(db):
+        try:
+            state = _load_state(state_path)
+            projects = _read_projects(db) if os.path.exists(db) else None
+        except Exception as exc:                       # a bad state file or database must not leave a stale "clean" status
+            summary["errors"].append(f"cannot read state or database: {type(exc).__name__}: {exc}"[:400])
+            _save_json(os.path.join(workdir, "pipeline_status.json"), summary)
+            raise
+        if projects is None:
             summary["errors"].append(f"no Cairn database at {db}")
         else:
-            projects = _read_projects(db)
             if start is not None:
                 try:
                     start()
@@ -257,6 +273,9 @@ def run_pipeline(
                 prior = state["projects"].get(pid) or {}
                 if prior.get("fingerprint") == fp and prior.get("result") in ("written", "denied"):
                     summary["projects"][pid] = {"result": "unchanged", "was": prior["result"]}
+                    if prior.get("retract_pending"):                    # keep saying it until someone retracts
+                        summary["projects"][pid]["warning"] = "restricted now, but findings written earlier remain in Loci"
+                        summary["errors"].append(f"{pid}: denied after earlier write; retract findings")
                     continue
                 entry: dict = {"result": None}
                 summary["projects"][pid] = entry
@@ -270,6 +289,7 @@ def run_pipeline(
                         if os.path.exists(ledger):
                             entry["warning"] = f"findings written before this denial remain in Loci ({ledger}); retract them"
                             summary["errors"].append(f"{pid}: denied after earlier write; retract findings")
+                            entry["retract_pending"] = True
                     else:
                         graded, warnings, retry = _grades_for(project, policy, db, run_cmd)
                         entry["grader_warnings"] = warnings
@@ -278,7 +298,9 @@ def run_pipeline(
                         info = {**policy["run_info"], "cairn_project_title": project["title"]}
                         wrote = cairn_loci_writer.run(
                             db, pid, None, os.path.join(workdir, "ledgers", f"{_safe(pid)}.json"), store, resolve=resolve,
-                            grades=graded, run_info=info, allow=True, find=find)
+                            grades=graded, run_info=info, allow=True, find=find,
+                            guard=lambda facts, p=project: restricted_reason(
+                                policy, p["title"], "", "", "\n".join(f["description"] for f in facts)))
                         entry.update(result="written", facts_stored=len(wrote["stored"]),
                                      facts_existing=len(wrote["existing"]), grades_stored=len(wrote["grades_stored"]),
                                      ungraded=sorted(f for f in project["facts"] if f not in graded
@@ -290,9 +312,13 @@ def run_pipeline(
                                 grades=cairn_labeller.check_grades(pid, quality))
                             entry["labels_new"] = labelled["labels_new"]
                             entry["labels_regrade_ignored"] = len(labelled["labels_regrade_ignored"])
+                            if labelled["labels_regrade_ignored"]:
+                                entry["warning"] = "a fact's grade changed after its label was written; the router keeps the old label"
                         elif graded:
                             entry["labels"] = "no session map yet"
                     state["projects"][pid] = {"fingerprint": fp, "result": entry["result"], "at": now()}
+                    if entry.get("retract_pending"):
+                        state["projects"][pid]["retract_pending"] = True
                     if entry["result"] == "written" and entry.get("grader_warnings") and entry.get("grader_retry"):
                         state["projects"][pid]["result"] = "written_no_grade"   # grader failed: retried next pass
                     if entry["result"] == "written" and entry.get("labels") == "no session map yet":

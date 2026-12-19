@@ -81,6 +81,10 @@ def load_sessions(path: str, salt: str = DEFAULT_SALT, stats: Optional[dict] = N
     appears twice with different intents (compared case-insensitively) is ambiguous: dropped and reported."""
     stats = stats if stats is not None else {}
     stats["sessions_ambiguous"] = []
+    with open(path, "rb") as probe:
+        head = probe.read(4096)
+    if head[:2] in (b"\xff\xfe", b"\xfe\xff") or b"\x00" in head:
+        raise ValueError(f"{path} looks like UTF-16 (PowerShell '>' output); write it as UTF-8")
     seen: dict = {}
     raw: dict = {}
     with open(path, encoding="utf-8-sig", errors="replace") as handle:
