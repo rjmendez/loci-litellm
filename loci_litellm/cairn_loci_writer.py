@@ -191,6 +191,7 @@ def run(
     resolve: Optional[Callable[..., Any]] = None, grades: Optional[dict] = None, dry_run: bool = False,
     run_info: Optional[dict] = None, allow: bool = False, find: Optional[Callable[[str], Any]] = None,
     start: Optional[Callable[[], Any]] = None, receipt_ok: Optional[Callable[[str], bool]] = None,
+    guard: Optional[Callable[[list], Optional[str]]] = None,
 ) -> dict:
     """Store the project's facts. `store(**kwargs)` returns the new Loci finding id; `resolve(investigation_id=...,
     finding_id=..., resolution="superseded")` retires an old one and is required when a fact changed since the
@@ -208,6 +209,8 @@ def run(
         raise ValueError("run_info must be a JSON object")
     info = dict(run_info or {})
     facts = load_facts(db_path, project)
+    if guard is not None and (reason := guard(facts)):          # re-checked on the facts this run is about to write
+        raise RestrictedRun(f"{project} is restricted ({reason}); nothing written")
     for text in _strings([project, [f"{k}" for k in checked], [g["receipt_ids"] for g in checked.values()]]):
         if redact_secrets(text) != text:
             raise SecretInFact(f"the project name or a grade of {project} matches a secret pattern; nothing written")
