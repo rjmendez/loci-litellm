@@ -236,6 +236,11 @@ def promote(plan: dict, ledger_path: str, store: Callable[..., Any], trusted_inv
     return out
 
 
+def _context(value: Any) -> str:
+    """investigation_start wants a string; the plan may hold the context as an object."""
+    return value if isinstance(value, str) else json.dumps(value, sort_keys=True)
+
+
 def main(argv: Optional[list] = None) -> int:
     import argparse
     from loci_litellm.loci_mcp_transport import LociMcp
@@ -250,7 +255,7 @@ def main(argv: Optional[list] = None) -> int:
     client = LociMcp(ns.url)
     result = {"execute": execute(plan, ns.ledger, client.store,
                                  start=lambda **a: client.start(a["investigation_id"], "BMA360 review quarantine",
-                                                                a.get("context", "")),
+                                                                _context(a.get("context", ""))),
                                  find=client.find_by_key)}
     if ns.trusted:
         result["promote"] = promote(plan, ns.ledger, client.store, ns.trusted,
