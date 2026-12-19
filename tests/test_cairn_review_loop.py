@@ -324,6 +324,18 @@ def test_context_plain_text_is_unchanged():
     assert loop._context("plain note") == "plain note"
 
 
+@pytest.mark.parametrize("value,expected", [
+    ({"b": 1, "a": 2}, 'context: {"a": 2, "b": 1}'),
+    (["a", 1], 'context: ["a", 1]'),
+    (" {}", "context:  {}"),
+    ("123", "context: 123"),
+    (None, "context: null"),
+    ("not json {", "not json {"),
+])
+def test_context_json_text_is_prefixed_and_other_text_is_not(value, expected):
+    assert loop._context(value) == expected
+
+
 def test_find_by_key_sees_a_top_level_idempotency_key(monkeypatch):
     from loci_litellm.loci_mcp_transport import LociMcp
     client = LociMcp("http://127.0.0.1:1/mcp")
