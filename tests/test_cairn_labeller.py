@@ -295,3 +295,38 @@ def test_a_utf16_sessions_file_is_an_error_not_silently_empty(bundle):
     (tmp / "sessions.txt").write_bytes(f"{UUID_I001} i001\n".encode("utf-16"))
     with pytest.raises(ValueError, match="UTF-16"):
         run(bundle, [decision("a", UUID_I001), outcome("a", "arm-a")])
+
+
+def _lines(path):
+    return [json.loads(x) for x in path.read_text().splitlines()]
+
+
+def test_retract_labels_tombstones_only_the_named_project_and_facts(bundle):
+    tmp = bundle[0]
+    run(bundle, [decision("a", UUID_I001), outcome("a", "arm-a"), decision("b", UUID_I002), outcome("b", "arm-a")])
+    labels = tmp / "labels.jsonl"
+    made = {x["fact"]: x["label_id"] for x in _lines(labels)}
+    assert sorted(made) == ["f001", "f002"]
+    done = cl.retract_labels("proj_x", str(labels), "fact deleted", facts=["f002"], now=7.0)
+    assert done == {"retracted": [made["f002"]], "already": 0}
+    tomb = _lines(labels)[-1]
+    assert (tomb["label_id"], tomb["retract"], tomb["reason"], tomb["ts"]) == (made["f002"], True, "fact deleted", 7.0)
+    assert len(_lines(labels)) == 3                                              # f001 untouched
+    other = cl.retract_labels("proj_other", str(labels), "x")
+    assert other == {"retracted": [], "already": 0}                              # a different project: nothing
+
+
+def test_retract_labels_twice_appends_once_and_the_labeller_never_relabels_a_retracted_fact(bundle):
+    tmp = bundle[0]
+    rows = [decision("a", UUID_I001), outcome("a", "arm-a")]
+    run(bundle, rows)
+    labels = tmp / "labels.jsonl"
+    assert len(cl.retract_labels("proj_x", str(labels), "r")["retracted"]) == 1
+    again = cl.retract_labels("proj_x", str(labels), "r")
+    assert again == {"retracted": [], "already": 1} and len(_lines(labels)) == 2
+    summary = run(bundle, rows)
+    assert summary["labels_new"] == 0 and summary["labels_retracted_skipped"] == 1
+    assert len(_lines(labels)) == 2
+    feed = LabelFeed(str(labels))
+    cells = CellStore()
+    assert feed.poll(cells, now=1.0, force=True) == 0 and feed.retracted_skipped == 1

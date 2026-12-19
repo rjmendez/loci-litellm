@@ -289,7 +289,7 @@ def test_restricted_text_in_a_fact_denies_the_project_and_variant_spellings_matc
     assert [c["source"] for c in loci.calls] == ["cairn:p3/f001"]
 
 
-def test_a_title_change_reprocesses_and_a_denial_after_a_write_is_reported(box):
+def test_a_title_change_reprocesses_and_a_denial_after_a_write_retracts_it(box):
     tmp, work = box
     db = work / "cairn.sqlite"
     make_db(db, [("p1", "benchmark", "completed", "g", "ordinary")])
@@ -300,8 +300,10 @@ def test_a_title_change_reprocesses_and_a_denial_after_a_write_is_reported(box):
     conn.commit()
     conn.close()
     summary = go(box, loci)
-    assert summary["projects"]["p1"]["result"] == "denied"
-    assert "retract" in summary["projects"]["p1"]["warning"] and len(summary["errors"]) == 1
+    entry = summary["projects"]["p1"]
+    assert entry["result"] == "denied" and summary["errors"] == []
+    assert entry["retracted"] == [{"why": "restricted", "facts": ["f001"], "findings": 1, "labels": 0}]
+    assert [(r["finding_id"], r["resolution"]) for r in loci.resolved] == [("F1", "superseded")]
 
 
 def test_a_bad_grader_answer_is_ignored_not_fatal(box):
@@ -377,22 +379,6 @@ def test_a_restricted_fact_that_appears_between_the_check_and_the_write_is_refus
     assert entry["result"] == "error" and "restricted" in entry["error"] and loci.calls == []
 
 
-def test_a_denial_after_an_earlier_write_keeps_being_reported_every_pass(box):
-    tmp, work = box
-    db = work / "cairn.sqlite"
-    make_db(db, [("p1", "benchmark", "completed", "g", "ordinary")])
-    loci = Loci()
-    go(box, loci)
-    conn = sqlite3.connect(db)
-    conn.execute("update facts set description='the 43,711 findings' where id='f001'")
-    conn.commit()
-    conn.close()
-    assert go(box, loci)["projects"]["p1"]["result"] == "denied"
-    third = go(box, loci)
-    assert third["projects"]["p1"]["result"] == "unchanged" and third["errors"] == [
-        "p1: denied after earlier write; retract findings"]
-
-
 def test_a_corrupt_state_file_writes_an_error_status_instead_of_leaving_a_clean_one(box):
     tmp, work = box
     make_db(work / "cairn.sqlite", [("p1", "a", "completed", "g", "x")])
@@ -458,3 +444,214 @@ def test_a_receipt_id_with_surrounding_spaces_is_a_permanent_warning_not_a_retry
     assert asked == [] and entry["ungraded"] == ["f001"] and "no surrounding spaces" in entry["grader_warnings"][0]
     assert go(box, Loci(), policy=_graded_policy(), run_cmd=_tv([" rcpt-1"]),
               receipt_ok=lambda r: True)["projects"]["p1"] == {"result": "unchanged", "was": "written"}
+
+
+# ---- automatic retraction -------------------------------------------------------------------------------
+
+class Clock:
+    def __init__(self, t=0.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+def _sql(db, *statements):
+    conn = sqlite3.connect(db)
+    for statement in statements:
+        conn.execute(statement)
+    conn.commit()
+    conn.close()
+
+
+def _add(db, fact, text="more"):
+    _sql(db, f"insert into facts values ('{fact}', 'p1', '{text}')")
+
+
+def _drop(db, *facts):
+    for fact in facts:
+        _sql(db, f"delete from facts where id='{fact}'")
+
+
+def _ledger(work, pid="p1"):
+    return json.loads((work / "ledgers" / f"{pid}.json").read_text())
+
+
+def _finding_of(loci, source):
+    return f"F{[c['source'] for c in loci.calls].index(source) + 1}"
+
+
+def _failed_collect(argv, **kw):
+    return subprocess.CompletedProcess(argv, 5, stdout="", stderr="wsl down")
+
+
+def _two_facts(box, clock):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "audit loops", "completed", "g", "gap A")])
+    _add(work / "cairn.sqlite", "f002", "gap B")
+    loci = Loci()
+    assert go(box, loci, now=clock)["projects"]["p1"]["result"] == "written"
+    return work / "cairn.sqlite", loci
+
+
+def test_a_restricted_project_loses_its_findings_and_labels_automatically(box):
+    tmp, work = box
+    db = work / "cairn.sqlite"
+    make_db(db, [("p1", "shadow row fields", "completed", "name the fields", "ans")])
+    (work / "sessions").mkdir()
+    (work / "sessions" / "p1.txt").write_text(f"{UUID_I1} i001\n")
+    learn = tmp / "learn"
+    learn.mkdir()
+    (learn / "shadow_rows.jsonl").write_text("\n".join([
+        json.dumps({"kind": "decision", "decision_id": "d1", "session_hash": session_hash(UUID_I1), "task_class": "explore", "tier": "medium"}),
+        json.dumps({"kind": "outcome", "decision_id": "d1", "arm": "arm-a", "ok": True})]) + "\n")
+    loci = Loci()
+    policy = _graded_policy()
+    run_cmd = _grader_says({"f001": {"tier": "deterministic_derived", "quality": 1.0}})
+    assert go(box, loci, policy=policy, run_cmd=run_cmd)["projects"]["p1"]["labels_new"] == 1
+    _sql(db, "update facts set description='the 43,711 findings' where id='f001'")
+    summary = go(box, loci, policy=policy, run_cmd=run_cmd)
+    entry = summary["projects"]["p1"]
+    assert entry["result"] == "denied" and summary["errors"] == []
+    assert entry["retracted"] == [{"why": "restricted", "facts": ["f001"], "findings": 2, "labels": 1}]
+    assert sorted(r["finding_id"] for r in loci.resolved) == ["F1", "F2"]
+    lines = [json.loads(x) for x in (learn / "labels.jsonl").read_text().splitlines()]
+    assert len(lines) == 2 and lines[1]["retract"] is True and lines[1]["label_id"] == lines[0]["label_id"]
+    assert _ledger(work)["facts"] == {} and sorted(_ledger(work)["retracted"]) == ["f001"]
+    third = go(box, loci, policy=policy, run_cmd=run_cmd)
+    assert third["projects"]["p1"]["result"] == "unchanged" and third["errors"] == [] and len(loci.resolved) == 2
+
+
+def test_a_restricted_project_is_not_retracted_on_an_unhealthy_pass_but_is_on_the_next_healthy_one(box):
+    tmp, work = box
+    db = work / "cairn.sqlite"
+    make_db(db, [("p1", "benchmark", "completed", "g", "ordinary")])
+    loci = Loci()
+    go(box, loci)
+    _sql(db, "update facts set description='the 43,711 findings' where id='f001'")
+    bad = go(box, loci, run_cmd=_failed_collect, collect_cmd=["collect"])
+    assert loci.resolved == [] and bad["retraction_allowed"] is False
+    assert bad["projects"]["p1"]["warning"] == "restricted; retraction waits: the collector did not succeed this pass"
+    assert "p1: denied after earlier write; retraction waits: the collector did not succeed this pass" in bad["errors"]
+    assert json.loads((work / "pipeline_state.json").read_text())["projects"]["p1"]["retract_pending"] is True
+    good = go(box, loci)
+    assert good["projects"]["p1"]["retracted"][0]["findings"] == 1
+    assert [r["finding_id"] for r in loci.resolved] == ["F1"]
+    assert "retract_pending" not in json.loads((work / "pipeline_state.json").read_text())["projects"]["p1"]
+
+
+def test_a_deleted_fact_is_retracted_only_after_two_healthy_passes_half_an_hour_apart(box):
+    clock = Clock(0.0)
+    db, loci = _two_facts(box, clock)
+    tmp, work = box
+    _drop(db, "f002")
+    stored = _finding_of(loci, "cairn:p1/f002")
+    clock.t = 100.0
+    first = go(box, loci, now=clock)
+    assert loci.resolved == [] and "retracted" not in first["projects"]["p1"]
+    clock.t = 1000.0
+    go(box, loci, now=clock)
+    assert loci.resolved == []                                                 # only 900 s since it was first missed
+    clock.t = 1900.0
+    last = go(box, loci, now=clock)
+    assert [(r["finding_id"], r["resolution"]) for r in loci.resolved] == [(stored, "superseded")]
+    assert last["projects"]["p1"]["retracted"] == [{"why": "fact deleted", "facts": ["f002"], "findings": 1, "labels": 0}]
+    assert list(_ledger(work)["facts"]) == ["f001"]                            # the other fact stays stored
+    assert "absent" not in json.loads((work / "pipeline_state.json").read_text())["projects"]["p1"]
+    clock.t = 5000.0
+    go(box, loci, now=clock)
+    assert len(loci.resolved) == 1                                             # and it is not retracted twice
+
+
+def test_a_fact_that_comes_back_resets_the_wait(box):
+    clock = Clock(0.0)
+    db, loci = _two_facts(box, clock)
+    _add(db, "f003", "gap C")
+    _add(db, "f004", "gap D")
+    go(box, loci, now=clock)
+    _drop(db, "f002")
+    clock.t = 100.0
+    go(box, loci, now=clock)
+    _add(db, "f002", "gap B")
+    _drop(db, "f003")                                   # another fact is missing, so the project keeps a pending wait
+    clock.t = 1000.0
+    go(box, loci, now=clock)
+    _drop(db, "f002")
+    clock.t = 1500.0
+    go(box, loci, now=clock)
+    clock.t = 2000.0
+    go(box, loci, now=clock)
+    assert loci.resolved == []                          # f002: 500 s since its second miss, not 1900
+    clock.t = 2900.0
+    go(box, loci, now=clock)
+    assert [r["finding_id"] for r in loci.resolved] == [_finding_of(loci, "cairn:p1/f003")]   # f003 waited 1900 s, f002 only 1400 s
+
+def test_a_failed_collection_never_counts_as_a_deletion_and_never_clears_the_wait(box):
+    clock = Clock(0.0)
+    db, loci = _two_facts(box, clock)
+    _drop(db, "f002")
+    clock.t = 100.0
+    go(box, loci, now=clock)
+    clock.t = 2000.0
+    bad = go(box, loci, now=clock, run_cmd=_failed_collect, collect_cmd=["collect"])
+    assert loci.resolved == [] and bad["retraction_allowed"] is False
+    assert bad["retraction_blocked_because"] == "the collector did not succeed this pass"
+    clock.t = 2100.0
+    go(box, loci, now=clock)
+    assert [r["finding_id"] for r in loci.resolved] == [_finding_of(loci, "cairn:p1/f002")]   # the first miss still counted
+
+
+def test_an_empty_or_projectless_database_retracts_nothing_and_reports_the_missing_project(box):
+    clock = Clock(0.0)
+    db, loci = _two_facts(box, clock)
+    tmp, work = box
+    db.unlink()
+    make_db(db, [])
+    clock.t = 100.0
+    go(box, loci, now=clock)
+    clock.t = 5000.0
+    summary = go(box, loci, now=clock)
+    assert loci.resolved == [] and summary["retraction_blocked_because"] == "no projects in the database"
+    assert summary["projects_missing"] == ["p1"]
+    assert sorted(_ledger(work)["facts"]) == ["f001", "f002"]
+
+
+def test_a_project_that_vanishes_is_reported_not_retracted_even_when_the_rest_is_healthy(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "a", "completed", "g", "x"), ("p2", "b", "completed", "g", "y")])
+    loci = Loci()
+    clock = Clock(0.0)
+    go(box, loci, now=clock)
+    _sql(work / "cairn.sqlite", "delete from projects where id='p2'", "delete from facts where project_id='p2'")
+    for t in (100.0, 5000.0):
+        clock.t = t
+        summary = go(box, loci, now=clock)
+    assert summary["retraction_allowed"] is True and summary["projects_missing"] == ["p2"]
+    assert loci.resolved == [] and list(_ledger(work, "p2")["facts"]) == ["f001"]
+
+
+def test_most_of_a_projects_facts_vanishing_at_once_is_blocked_as_a_bad_read(box):
+    clock = Clock(0.0)
+    db, loci = _two_facts(box, clock)
+    tmp, work = box
+    _add(db, "f003", "gap C")
+    go(box, loci, now=clock)
+    _drop(db, "f002", "f003")
+    for t in (100.0, 5000.0):
+        clock.t = t
+        summary = go(box, loci, now=clock)
+    assert loci.resolved == [] and summary["retract_blocked"] == {"p1": ["f002", "f003"]}
+    assert summary["errors"] == ["p1: 2 of 3 stored facts vanished at once; not retracting (looks like a bad read, check Cairn)"]
+
+
+def test_a_project_left_with_no_facts_besides_origin_and_goal_is_not_trusted(box):
+    clock = Clock(0.0)
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "a", "completed", "g", "x")])
+    loci = Loci()
+    go(box, loci, now=clock)
+    _drop(work / "cairn.sqlite", "f001")
+    for t in (100.0, 5000.0):
+        clock.t = t
+        summary = go(box, loci, now=clock)
+    assert loci.resolved == [] and summary["retract_blocked"] == {"p1": ["f001"]}

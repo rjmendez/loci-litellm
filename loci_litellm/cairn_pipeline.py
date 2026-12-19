@@ -14,6 +14,14 @@ Each pass (run it from a scheduler):
   4. grades the facts with the policy's graders (deterministic commands). Facts with no grader stay ungraded;
   5. writes the facts to Loci (cairn_loci_writer: model_asserted facts, grades as separate findings, ledger);
   6. turns graded facts into router labels (cairn_labeller) when the session map exists.
+Retraction is automatic and guarded. A project that turns restricted after it was written has every finding
+(facts and grades, resolved `superseded`) and router label (a tombstone line in labels.jsonl) retracted in that pass.
+A fact deleted in Cairn is retracted only when the pass was healthy (the collector, if configured, succeeded; the
+database passes quick_check and holds projects; Loci answered), the project is present, finished and still has
+facts, fewer than half of its stored facts vanished at once, and the fact was absent in two healthy passes at least
+RETRACT_DEBOUNCE_S apart (a fact that comes back starts over; an unhealthy pass neither counts nor clears). A whole
+project that disappears is reported (`projects_missing`), never retracted. Loci keeps finding text (append-only):
+retraction hides it from recall. The router drops a retracted label at its next restart (it replays the file).
 A failure in one project is recorded and never stops the others; the next pass retries it. The exit code is 1
 when any project failed or Loci was unreachable. State, a log line per pass and the last status are under the
 workdir. Only one pass runs at a time (an OS file lock that dies with its holder).
@@ -43,6 +51,8 @@ from loci_litellm import cairn_labeller, cairn_loci_writer
 from loci_litellm.cairn_loci_writer import GRADE_TIERS, INVESTIGATION_ID
 
 FINISHED = ("completed", "stopped")
+RETRACT_DEBOUNCE_S = 1800        # a fact must be absent in two healthy passes at least this far apart
+RETRACT_MASS_LOSS = 0.5          # more than this share of a project's stored facts vanishing at once is a bad read
 DEFAULT_POLICY: dict = {
     "restricted_patterns": [r"43[\s,._]?711", r"problem[\s_\-#]*(4|four)\b", r"\brestricted\b", r"\[private\]"],
     "graders": [],
@@ -110,6 +120,71 @@ def _read_projects(db_path: str) -> list:
         return projects
     finally:
         conn.close()
+
+
+def _db_unhealthy(db_path: str) -> Optional[str]:
+    """None when the collected copy is sound enough to trust an ABSENCE in it: `quick_check` ok and at least one
+    project. A reason string otherwise (no retraction is allowed then)."""
+    conn = sqlite3.connect("file:" + cairn_loci_writer.quote(os.path.abspath(db_path).replace("\\", "/")) + "?mode=ro", uri=True)
+    try:
+        check = [row[0] for row in conn.execute("pragma quick_check").fetchall()]
+        if check != ["ok"]:
+            return f"quick_check: {'; '.join(str(c) for c in check)[:120]}"
+        if conn.execute("select count(*) from projects").fetchone()[0] < 1:
+            return "no projects in the database"
+        return None
+    finally:
+        conn.close()
+
+
+def _retract_project(pid: str, ledger: str, resolve: Callable[..., Any], labels: str, reason: str,
+                     now: Callable[[], float], facts: Optional[list] = None) -> dict:
+    """Router labels first (idempotent tombstones), then the Loci findings: a crash between the two leaves the
+    ledger still listing the facts, so the next pass finishes the labels and findings both."""
+    gone_labels = cairn_labeller.retract_labels(pid, labels, reason, facts=facts, now=now())
+    done = cairn_loci_writer.retract(ledger, resolve, project=pid, reason=reason, fact_ids=facts, now=now)
+    return {"facts": done["facts"], "findings": len(done["findings"]), "labels": len(gone_labels["retracted"])}
+
+
+def _reconcile_deleted(pid: str, project: dict, ledger: str, labels: str, resolve: Callable[..., Any],
+                       st: dict, healthy: bool, now: Callable[[], float], summary: dict) -> None:
+    """Retract the findings and labels of a fact that is genuinely gone from a finished project. Genuinely gone =
+    the collection ran and succeeded, the database passes quick_check, the project is present and finished with
+    other facts still in it, fewer than half of its stored facts vanished at once, and the fact was absent in two
+    healthy passes at least RETRACT_DEBOUNCE_S apart. A pass that is not healthy neither counts nor clears."""
+    if not healthy or not os.path.exists(ledger):
+        return
+    stored = cairn_loci_writer._load_ledger(ledger)
+    tracked = set(stored["facts"]) | set(stored["grades"])
+    absent = st.setdefault("absent", {})
+    gone = {f for f in tracked if f not in project["facts"]}
+    for fact in list(absent):
+        if fact not in gone:
+            del absent[fact]                                   # it came back (or was retracted): start over
+    if not gone:
+        st.pop("absent", None)
+        return
+    others = [f for f in project["facts"] if f not in ("origin", "goal")]
+    if not others or (len(tracked) >= 2 and len(gone) / len(tracked) > RETRACT_MASS_LOSS):
+        summary.setdefault("retract_blocked", {})[pid] = sorted(gone)
+        summary["errors"].append(f"{pid}: {len(gone)} of {len(tracked)} stored facts vanished at once; "
+                                 "not retracting (looks like a bad read, check Cairn)")
+        return
+    ready = []
+    for fact in sorted(gone):
+        seen = absent.get(fact)
+        if seen is None:
+            absent[fact] = {"first": now()}
+        elif now() - seen["first"] >= RETRACT_DEBOUNCE_S:
+            ready.append(fact)
+    if ready:
+        done = _retract_project(pid, ledger, resolve, labels, "fact deleted in Cairn (absent in two healthy passes)",
+                                now, facts=ready)
+        for fact in ready:
+            absent.pop(fact, None)
+        summary["projects"][pid].setdefault("retracted", []).append({"why": "fact deleted", **done})
+    if not absent:
+        st.pop("absent", None)
 
 
 def _fingerprint(project: dict, policy_hash: str) -> str:
@@ -281,6 +356,24 @@ def run_pipeline(
                 except Exception as exc:
                     summary["errors"].append(f"Loci unreachable: {exc!r}"[:300])
                     projects = []
+            bad = None
+            try:
+                bad = _db_unhealthy(db)
+            except Exception as exc:
+                bad = f"{type(exc).__name__}: {exc}"[:120]
+            if collect_cmd and summary["collected"] is not True:
+                bad = bad or "the collector did not succeed this pass"
+            if not projects:
+                bad = bad or "no projects read"
+            healthy = bad is None
+            summary["retraction_allowed"] = healthy
+            if not healthy:
+                summary["retraction_blocked_because"] = bad
+            labels_path = os.path.join(learn_dir, "labels.jsonl")
+            for gone_project in sorted(p for p in (os.path.splitext(n)[0] for n in (
+                    os.listdir(os.path.join(workdir, "ledgers")) if os.path.isdir(os.path.join(workdir, "ledgers")) else []))
+                    if p not in {_safe(q["id"]) for q in projects}):
+                summary.setdefault("projects_missing", []).append(gone_project)    # reported, never retracted
             for project in projects:
                 pid = project["id"]
                 if project["status"] not in FINISHED:
@@ -290,9 +383,23 @@ def run_pipeline(
                 prior = state["projects"].get(pid) or {}
                 if prior.get("fingerprint") == fp and prior.get("result") in ("written", "denied"):
                     summary["projects"][pid] = {"result": "unchanged", "was": prior["result"]}
-                    if prior.get("retract_pending"):                    # keep saying it until someone retracts
-                        summary["projects"][pid]["warning"] = "restricted now, but findings written earlier remain in Loci"
-                        summary["errors"].append(f"{pid}: denied after earlier write; retract findings")
+                    ledger = os.path.join(workdir, "ledgers", f"{_safe(pid)}.json")
+                    try:
+                        if prior.get("retract_pending"):                # denied earlier, retraction not finished
+                            if healthy:
+                                done = _retract_project(pid, ledger, resolve, labels_path, "project is restricted",
+                                                        now)
+                                summary["projects"][pid]["retracted"] = [{"why": "restricted", **done}]
+                                prior.pop("retract_pending", None)
+                            else:
+                                summary["projects"][pid]["warning"] = f"restricted; retraction waits: {bad}"
+                                summary["errors"].append(f"{pid}: denied after earlier write; retraction waits: {bad}")
+                        _reconcile_deleted(pid, project, ledger, labels_path, resolve, prior, healthy, now, summary)
+                    except Exception as exc:
+                        summary["projects"][pid].update(result="error", error=f"{type(exc).__name__}: {exc}"[:400])
+                        summary["errors"].append(f"{pid}: {summary['projects'][pid]['error']}")
+                    state["projects"][pid] = prior
+                    _save_json(state_path, state)
                     continue
                 entry: dict = {"result": None}
                 summary["projects"][pid] = entry
@@ -304,9 +411,14 @@ def run_pipeline(
                         entry.update(result="denied", reason=reason)
                         ledger = os.path.join(workdir, "ledgers", f"{_safe(pid)}.json")
                         if os.path.exists(ledger):
-                            entry["warning"] = f"findings written before this denial remain in Loci ({ledger}); retract them"
-                            summary["errors"].append(f"{pid}: denied after earlier write; retract findings")
-                            entry["retract_pending"] = True
+                            if healthy:
+                                done = _retract_project(pid, ledger, resolve, labels_path,
+                                                        f"project became restricted ({reason})"[:300], now)
+                                entry["retracted"] = [{"why": "restricted", **done}]
+                            else:
+                                entry["warning"] = f"restricted; retraction waits: {bad}"
+                                summary["errors"].append(f"{pid}: denied after earlier write; retraction waits: {bad}")
+                                entry["retract_pending"] = True
                     else:
                         graded, warnings, retry = _grades_for(project, policy, db, run_cmd, receipt_ok)
                         entry["grader_warnings"] = warnings
@@ -334,6 +446,11 @@ def run_pipeline(
                         elif graded:
                             entry["labels"] = "no session map yet"
                     state["projects"][pid] = {"fingerprint": fp, "result": entry["result"], "at": now()}
+                    if prior.get("absent"):
+                        state["projects"][pid]["absent"] = prior["absent"]
+                    if entry["result"] == "written":
+                        _reconcile_deleted(pid, project, os.path.join(workdir, "ledgers", f"{_safe(pid)}.json"),
+                                           labels_path, resolve, state["projects"][pid], healthy, now, summary)
                     if entry.get("retract_pending"):
                         state["projects"][pid]["retract_pending"] = True
                     if entry["result"] == "written" and entry.get("grader_warnings") and entry.get("grader_retry"):
