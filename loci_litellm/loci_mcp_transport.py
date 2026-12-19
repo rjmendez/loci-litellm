@@ -155,6 +155,8 @@ class LociMcp:
         data = self.call("investigation_load", investigation_id=investigation_id, last_n_findings=5000)
         for finding in data.get("recent_findings") or []:
             meta = finding.get("metadata") or {}
+            if meta.get("idempotency_key") == key:
+                return str(finding["id"])
             for block in ("cairn", "cairn_grade"):
                 if isinstance(meta.get(block), dict) and meta[block].get("idempotency_key") == key:
                     return str(finding["id"])

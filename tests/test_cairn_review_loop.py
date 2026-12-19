@@ -27,35 +27,52 @@ def grade(ckey, result):
         "metadata": {"idempotency_key": f"{ckey}:g", "result": result}}}
 
 
-def make_plan():
+def make_plan(extra=()):
     k0, c0 = claim(0, "A is 1")
     k1, c1 = claim(1, "B is 2")
     _, c2 = claim(2, "C is 3")
     calls = [{"tool": "investigation_start", "args": {"investigation_id": INV, "context": "{}"}},
-             c0, grade(k0, "pass"), c1, grade(k1, "fail"), c2]
+             c0, grade(k0, "pass"), c1, grade(k1, "fail"), c2, *extra]
     return {"summary": {"ok": True, "problems": []}, "calls": calls}
 
 
+def second_grade(ckey, result, tag):
+    g = grade(ckey, result)
+    g["args"]["metadata"]["idempotency_key"] = f"{ckey}:{tag}"
+    return g
+
+
 class Recorder:
-    def __init__(self):
-        self.stores, self.starts = [], []
+    """Ids are unique per store (investigation + counter), so a finding cited across investigations shows."""
+
+    def __init__(self, fail_on=None):
+        self.stores, self.starts, self.fail_on = [], [], fail_on
 
     def store(self, **kw):
+        if self.fail_on and self.fail_on(kw):
+            self.fail_on = None
+            raise RuntimeError("loci down")
         self.stores.append(kw)
-        return f"F{len(self.stores)}"
+        return f"{kw['investigation_id']}#{len(self.stores)}"
 
     def start(self, **kw):
         self.starts.append(kw)
+
+    def texts(self, inv=None):
+        return [s["text"] for s in self.stores if inv is None or s["investigation_id"] == inv]
+
+
+TRUSTED = "bma360-review-verified"
+ALL_KEYS = ["run:0:abc0", "run:0:abc0:g", "run:1:abc1", "run:1:abc1:g", "run:2:abc2"]
 
 
 def test_execute_stores_claims_then_grades_citing_real_ids(tmp_path):
     rec, led = Recorder(), str(tmp_path / "l.json")
     out = loop.execute(make_plan(), led, rec.store, start=rec.start)
-    assert [s["text"] for s in rec.stores] == ["A is 1", "grade pass (claim run:0:abc0)", "B is 2",
-                                              "grade fail (claim run:1:abc1)", "C is 3"]
-    assert rec.stores[1]["derived_from"] == ["F1"]
-    assert rec.stores[3]["derived_from"] == ["F3"]
-    assert len(out["stored"]) == 5 and out["existing"] == [] and out["refused"] == []
+    assert rec.texts() == ["A is 1", "grade pass (claim run:0:abc0)", "B is 2", "grade fail (claim run:1:abc1)", "C is 3"]
+    assert rec.stores[1]["derived_from"] == [f"{INV}#1"]
+    assert rec.stores[3]["derived_from"] == [f"{INV}#3"]
+    assert (out["stored"], out["existing"], out["refused"]) == (ALL_KEYS, [], [])
     assert rec.starts == [{"investigation_id": INV, "context": "{}"}]
 
 
@@ -64,25 +81,54 @@ def test_rerun_stores_nothing(tmp_path):
     loop.execute(make_plan(), led, rec.store)
     out = loop.execute(make_plan(), led, rec.store)
     assert len(rec.stores) == 5
-    assert out["stored"] == [] and len(out["existing"]) == 5
+    assert (out["stored"], out["existing"]) == ([], ALL_KEYS)
 
 
-def test_inflight_marker_adopts_landed_store(tmp_path):
+def test_changed_content_under_a_stored_key_is_refused(tmp_path):
+    rec, led = Recorder(), str(tmp_path / "l.json")
+    loop.execute(make_plan(), led, rec.store)
+    plan = make_plan()
+    plan["calls"][4]["args"]["metadata"]["result"] = "pass"      # fail -> pass after the fact
+    with pytest.raises(loop.PlanError, match="run:1:abc1:g changed since it was stored"):
+        loop.execute(plan, led, rec.store)
+
+
+def test_ledger_of_another_investigation_is_refused(tmp_path):
     led = tmp_path / "l.json"
-    led.write_text(json.dumps({"stored": {}, "inflight": {"run:0:abc0": {}}, "promoted": {}}))
-    rec = Recorder()
-    out = loop.execute(make_plan(), str(led), rec.store, find=lambda inv, key: "LANDED" if key == "run:0:abc0" else None)
-    assert out["adopted"] == ["run:0:abc0"]
-    assert "A is 1" not in [s["text"] for s in rec.stores]
-    assert next(s for s in rec.stores if s["text"].startswith("grade pass"))["derived_from"] == ["LANDED"]
+    led.write_text(json.dumps({"investigation": "q__other", "stored": {}, "inflight": {}, "promoted": {}}))
+    with pytest.raises(loop.PlanError, match="ledger belongs to 'q__other'"):
+        loop.execute(make_plan(), str(led), Recorder().store)
 
 
-def test_inflight_marker_not_found_stores_again(tmp_path):
-    led = tmp_path / "l.json"
-    led.write_text(json.dumps({"stored": {}, "inflight": {"run:0:abc0": {}}, "promoted": {}}))
+def crashed_ledger(tmp_path):
+    rec, led = Recorder(fail_on=lambda kw: kw["text"] == "B is 2"), str(tmp_path / "l.json")
+    with pytest.raises(RuntimeError, match="loci down"):
+        loop.execute(make_plan(), led, rec.store)
+    return led
+
+
+def test_crash_then_find_adopts_the_store_that_landed(tmp_path):
+    led = crashed_ledger(tmp_path)
     rec = Recorder()
-    out = loop.execute(make_plan(), str(led), rec.store, find=lambda inv, key: None)
-    assert out["adopted"] == [] and rec.stores[0]["text"] == "A is 1"
+    out = loop.execute(make_plan(), led, rec.store, find=lambda inv, key: "LANDED" if key == "run:1:abc1" else None)
+    assert out["adopted"] == ["run:1:abc1"]
+    assert rec.texts() == ["grade fail (claim run:1:abc1)", "C is 3"]
+    assert rec.stores[0]["derived_from"] == ["LANDED"]
+
+
+def test_crash_then_find_none_stores_it_again(tmp_path):
+    led = crashed_ledger(tmp_path)
+    rec = Recorder()
+    out = loop.execute(make_plan(), led, rec.store, find=lambda inv, key: None)
+    assert out["adopted"] == [] and rec.texts() == ["B is 2", "grade fail (claim run:1:abc1)", "C is 3"]
+
+
+def test_crash_without_find_refuses_instead_of_storing_twice(tmp_path):
+    led = crashed_ledger(tmp_path)
+    rec = Recorder()
+    with pytest.raises(loop.PlanError, match="stored:run:1:abc1 was in flight"):
+        loop.execute(make_plan(), led, rec.store)
+    assert rec.stores == []
 
 
 def test_grade_with_unstored_claim_is_refused(tmp_path):
@@ -91,7 +137,7 @@ def test_grade_with_unstored_claim_is_refused(tmp_path):
     rec = Recorder()
     out = loop.execute(plan, str(tmp_path / "l.json"), rec.store)
     assert out["refused"] == [{"key": "run:0:abc0:g", "why": "grade names a claim that was not stored"}]
-    assert "grade pass (claim run:0:abc0)" not in [s["text"] for s in rec.stores]
+    assert "grade pass (claim run:0:abc0)" not in rec.texts()
 
 
 @pytest.mark.parametrize("mutate,match", [
@@ -101,6 +147,8 @@ def test_grade_with_unstored_claim_is_refused(tmp_path):
     (lambda p: p["calls"][1]["args"]["metadata"].pop("idempotency_key"), "no idempotency_key"),
     (lambda p: p["calls"].append(copy.deepcopy(p["calls"][1])), "duplicate idempotency key"),
     (lambda p: p["calls"][1].update(tool="memory_promote"), "unexpected tool"),
+    (lambda p: p["calls"][2]["args"].update(derived_from=["some-trusted-finding"]), "only hold <finding id of KEY>"),
+    (lambda p: p["calls"][1].pop("args"), "every call needs an args object"),
 ])
 def test_bad_plan_is_refused_before_any_write(tmp_path, mutate, match):
     plan = make_plan()
@@ -111,37 +159,140 @@ def test_bad_plan_is_refused_before_any_write(tmp_path, mutate, match):
     assert rec.stores == [] and rec.starts == []
 
 
-def test_promote_copies_only_passing_claim_with_its_grade(tmp_path):
+def executed(tmp_path, plan=None):
     rec, led = Recorder(), str(tmp_path / "l.json")
-    loop.execute(make_plan(), led, rec.store)
+    loop.execute(plan or make_plan(), led, rec.store)
     rec.stores.clear()
-    out = loop.promote(make_plan(), led, rec.store, "bma360-review-verified", start=rec.start)
-    assert out["promoted"] == ["run:0:abc0:g"]
-    assert out["skipped"] == [{"key": "run:1:abc1:g", "why": "grade result 'fail'"}]
+    return rec, led
+
+
+def test_promote_copies_only_passing_claim_with_its_grade(tmp_path):
+    rec, led = executed(tmp_path)
+    out = loop.promote(make_plan(), led, rec.store, TRUSTED, start=rec.start)
+    assert out["promoted"] == ["run:0:abc0"]
+    assert out["skipped"] == [{"key": "run:1:abc1", "why": "grade result 'fail'"},
+                              {"key": "run:2:abc2", "why": "no grade"}]
     claim_w, grade_w = rec.stores
     assert (claim_w["investigation_id"], claim_w["text"], claim_w["evidence_provenance_tier"]) == \
-        ("bma360-review-verified", "A is 1", "model_asserted")
-    assert claim_w["metadata"]["promoted_from"] == f"{INV}:F1"
-    assert (grade_w["evidence_provenance_tier"], grade_w["derived_from"]) == ("deterministic_derived", ["F1"])
-    assert rec.starts[0]["investigation_id"] == "bma360-review-verified"
+        (TRUSTED, "A is 1", "model_asserted")
+    assert claim_w["metadata"]["promoted_from"] == f"{INV}:{INV}#1"
+    # the grade cites the TRUSTED copy, never the quarantine finding
+    assert (grade_w["investigation_id"], grade_w["evidence_provenance_tier"], grade_w["derived_from"]) == \
+        (TRUSTED, "deterministic_derived", [f"{TRUSTED}#1"])
+    assert [s["investigation_id"] for s in rec.starts] == [TRUSTED]
+
+
+def test_unverifiable_and_missing_results_do_not_promote(tmp_path):
+    for result in ("unverifiable", None):
+        plan = make_plan()
+        plan["calls"][2]["args"]["metadata"]["result"] = result
+        rec, led = executed(tmp_path, plan)
+        out = loop.promote(plan, led, rec.store, TRUSTED)
+        assert (rec.stores, out["promoted"]) == ([], [])
+        assert out["skipped"][0] == {"key": "run:0:abc0", "why": f"grade result {result!r}"}
+        (tmp_path / "l.json").unlink()
 
 
 def test_promote_twice_is_a_noop(tmp_path):
-    rec, led = Recorder(), str(tmp_path / "l.json")
-    loop.execute(make_plan(), led, rec.store)
-    loop.promote(make_plan(), led, rec.store, "trusted")
+    rec, led = executed(tmp_path)
+    loop.promote(make_plan(), led, rec.store, TRUSTED)
     n = len(rec.stores)
-    out = loop.promote(make_plan(), led, rec.store, "trusted")
-    assert len(rec.stores) == n and out["existing"] == ["run:0:abc0:g"] and out["promoted"] == []
+    out = loop.promote(make_plan(), led, rec.store, TRUSTED)
+    assert (len(rec.stores), out["existing"], out["promoted"]) == (n, ["run:0:abc0"], [])
+
+
+def test_two_passing_grades_promote_the_claim_once(tmp_path):
+    plan = make_plan([second_grade("run:0:abc0", "pass", "g2")])
+    rec, led = executed(tmp_path, plan)
+    out = loop.promote(plan, led, rec.store, TRUSTED)
+    assert out["promoted"] == ["run:0:abc0"]
+    assert rec.texts(TRUSTED).count("A is 1") == 1
+
+
+def test_one_failing_grade_keeps_the_claim_in_quarantine(tmp_path):
+    plan = make_plan([second_grade("run:0:abc0", "fail", "g2")])
+    rec, led = executed(tmp_path, plan)
+    out = loop.promote(plan, led, rec.store, TRUSTED)
+    assert (rec.stores, out["promoted"]) == ([], [])
+    assert out["skipped"][0] == {"key": "run:0:abc0", "why": "grade result 'fail'"}
+
+
+def test_promote_refuses_a_plan_changed_after_quarantine(tmp_path):
+    plan = make_plan()
+    rec, led = executed(tmp_path, plan)
+    tampered = make_plan()
+    tampered["calls"][4]["args"]["metadata"]["result"] = "pass"      # failed claim 1 flipped to pass
+    out = loop.promote(tampered, led, rec.store, TRUSTED)
+    assert out["promoted"] == ["run:0:abc0"]
+    assert {"key": "run:1:abc1", "why": "claim or grade not in quarantine as planned"} in out["skipped"]
+    assert "B is 2" not in rec.texts()
+
+
+def test_promote_crash_between_claim_and_grade_does_not_duplicate(tmp_path):
+    rec, led = executed(tmp_path)
+    rec.fail_on = lambda kw: kw["evidence_provenance_tier"] == "deterministic_derived"
+    with pytest.raises(RuntimeError, match="loci down"):
+        loop.promote(make_plan(), led, rec.store, TRUSTED)
+    out = loop.promote(make_plan(), led, rec.store, TRUSTED, find=lambda inv, key: None)
+    assert out["promoted"] == ["run:0:abc0"]
+    assert rec.texts(TRUSTED) == ["A is 1", "grade pass (claim run:0:abc0)"]
+
+
+def test_promote_crash_without_find_refuses(tmp_path):
+    rec, led = executed(tmp_path)
+    rec.fail_on = lambda kw: kw["evidence_provenance_tier"] == "deterministic_derived"
+    with pytest.raises(RuntimeError):
+        loop.promote(make_plan(), led, rec.store, TRUSTED)
+    with pytest.raises(loop.PlanError, match="was in flight"):
+        loop.promote(make_plan(), led, rec.store, TRUSTED)
 
 
 def test_promote_before_execute_promotes_nothing(tmp_path):
     rec = Recorder()
-    out = loop.promote(make_plan(), str(tmp_path / "l.json"), rec.store, "trusted")
-    assert rec.stores == [] and out["promoted"] == []
-    assert out["skipped"][0]["why"] == "claim or grade not in quarantine"
+    out = loop.promote(make_plan(), str(tmp_path / "l.json"), rec.store, TRUSTED, start=rec.start)
+    assert (rec.stores, rec.starts, out["promoted"]) == ([], [], [])
+    assert out["skipped"][0] == {"key": "run:0:abc0", "why": "claim or grade not in quarantine as planned"}
 
 
-def test_promote_into_quarantine_is_refused(tmp_path):
+@pytest.mark.parametrize("target", ["Q__x", " q__x"])
+def test_promote_into_quarantine_is_refused(tmp_path, target):
     with pytest.raises(loop.PlanError, match="must not be a quarantine"):
-        loop.promote(make_plan(), str(tmp_path / "l.json"), Recorder().store, "Q__x")
+        loop.promote(make_plan(), str(tmp_path / "l.json"), Recorder().store, target)
+
+
+def test_main_runs_plan_and_promotes_via_the_transport(tmp_path, monkeypatch):
+    class Client:
+        calls = []
+
+        def __init__(self, url):
+            self.n = 0
+
+        def start(self, inv, title, context=""):
+            Client.calls.append(("start", inv))
+
+        def store(self, **kw):
+            self.n += 1
+            Client.calls.append(("store", kw["investigation_id"], kw["text"]))
+            return f"id{self.n}"
+
+        def find_by_key(self, inv, key):
+            return None
+
+    import loci_litellm.loci_mcp_transport as tr
+    monkeypatch.setattr(tr, "LociMcp", Client)
+    plan_f = tmp_path / "plan.json"
+    plan_f.write_text(json.dumps(make_plan()))
+    assert loop.main(["--plan", str(plan_f), "--ledger", str(tmp_path / "l.json"), "--trusted", TRUSTED]) == 0
+    assert [c for c in Client.calls if c[0] == "store" and c[1] == TRUSTED] == [
+        ("store", TRUSTED, "A is 1"), ("store", TRUSTED, "grade pass (claim run:0:abc0)")]
+    assert Client.calls[0] == ("start", INV)
+
+
+def test_find_by_key_sees_a_top_level_idempotency_key(monkeypatch):
+    from loci_litellm.loci_mcp_transport import LociMcp
+    client = LociMcp("http://127.0.0.1:1/mcp")
+    findings = [{"id": "X1", "metadata": {"idempotency_key": "other"}},
+                {"id": "X2", "metadata": {"idempotency_key": "run:0:abc0"}}]
+    monkeypatch.setattr(client, "call", lambda tool, **kw: {"recent_findings": findings})
+    assert client.find_by_key(INV, "run:0:abc0") == "X2"
+    assert client.find_by_key(INV, "missing") is None
