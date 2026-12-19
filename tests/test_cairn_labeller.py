@@ -270,3 +270,21 @@ def test_a_database_path_with_special_characters_is_read(tmp_path):
     folder.mkdir()
     db = make_db(folder / "cairn.sqlite")
     assert cl.intent_facts(db, "proj_x") == {"i001": "f001", "i002": "f002"}
+
+
+def test_an_upper_case_session_id_that_the_router_hashed_as_sent_still_joins(bundle):
+    tmp = bundle[0]
+    upper = "ABCDEFAB-1111-4111-8111-ABCDEFABCDEF"
+    (tmp / "sessions.txt").write_text(f"{upper} i001\n", encoding="utf-8")
+    summary = run(bundle, [decision("a", upper), outcome("a", "arm-a")])
+    assert summary["calls_joined"] == 1
+
+
+def test_two_real_outcomes_sharing_a_caller_chosen_call_id_both_count(bundle):
+    def out(did, call_id, ts):
+        return json.dumps({"kind": "outcome", "decision_id": did, "arm": "arm-a", "ok": True, "attested_client": True,
+                           "call_id": call_id, "ts": ts})
+    rows = [decision("a", UUID_I001), decision("b", UUID_I001), out("a", "same", 1), out("b", "same", 2),
+            out("a", "same", 1)]
+    summary = run(bundle, rows)
+    assert summary["calls_joined"] == 2 and summary["outcomes_duplicate"] == 1

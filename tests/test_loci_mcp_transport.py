@@ -175,7 +175,7 @@ def test_find_by_key_returns_the_finding_id_for_a_fact_or_a_grade_key_and_none_o
             return rpc(body, {}, **{"mcp-session-id": "S1"})
         if body.get("method") == "notifications/initialized":
             return httpx.Response(202)
-        assert body["params"]["name"] == "investigation_load" and body["params"]["arguments"]["last_n_findings"] == 2000
+        assert body["params"]["name"] == "investigation_load" and body["params"]["arguments"]["last_n_findings"] == 5000
         return rpc(body, tool_text({"recent_findings": findings}))
 
     client, _ = make(handler)

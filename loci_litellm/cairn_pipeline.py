@@ -16,7 +16,7 @@ Each pass (run it from a scheduler):
   6. turns graded facts into router labels (cairn_labeller) when the session map exists.
 A failure in one project is recorded and never stops the others; the next pass retries it. The exit code is 1
 when any project failed or Loci was unreachable. State, a log line per pass and the last status are under the
-workdir. Only one pass runs at a time (a lock file, stale after an hour).
+workdir. Only one pass runs at a time (an OS file lock that dies with its holder).
 
 Policy file (JSON, every key optional; these are the defaults):
   {"restricted_patterns": ["43[,.]?711", "problem\\s*4\\b", "\\brestricted\\b", "\\[private\\]"],
@@ -43,7 +43,6 @@ from loci_litellm import cairn_labeller, cairn_loci_writer
 from loci_litellm.cairn_loci_writer import GRADE_TIERS, INVESTIGATION_ID
 
 FINISHED = ("completed", "stopped")
-LOCK_STALE_S = 3600
 DEFAULT_POLICY: dict = {
     "restricted_patterns": [r"43[\s,._]?711", r"problem[\s_\-#]*(4|four)\b", r"\brestricted\b", r"\[private\]"],
     "graders": [],
@@ -120,11 +119,13 @@ def _run_grader(grader: dict, db_path: str, project: str, run_cmd: Callable[...,
 
 
 def _grades_for(project: dict, policy: dict, db_path: str, run_cmd: Callable[..., Any]) -> tuple:
-    """({fact: {tier, quality}}, [warnings]); a failing grader leaves the facts ungraded and says so."""
+    """({fact: {tier, quality}}, [warnings], retry); a failing grader leaves the facts ungraded and says so. `retry`
+    is true only when a grader itself failed (it may work next time); a bad answer is deterministic and is not retried."""
     goal = project["facts"].get("goal") or ""
     haystack = f"{project['title']}\n{goal}"
     graded: dict = {}
     warnings = []
+    retry = False
     for grader in policy["graders"]:
         if not re.search(grader["match"], haystack, re.IGNORECASE):
             continue
@@ -132,68 +133,61 @@ def _grades_for(project: dict, policy: dict, db_path: str, run_cmd: Callable[...
             result = _run_grader(grader, db_path, project["id"], run_cmd)
         except Exception as exc:                                   # a grader fails open: the facts stay ungraded
             warnings.append(f"grader {grader['name']}: {exc!r}"[:300])
+            retry = True
             continue
         for fact, grade in result.items():
             if fact in project["facts"] and fact not in ("origin", "goal") and isinstance(grade, dict) \
-                    and grade.get("tier") in ("deterministic_derived", "tool_verified"):
+                    and grade.get("tier") == "deterministic_derived":       # no receipt verifier exists: nothing else
                 q = grade.get("quality")
                 if isinstance(q, bool) or not isinstance(q, (int, float)) or not 0.0 <= q <= 1.0:
                     warnings.append(f"grader {grader['name']}: bad quality for {fact}")
                     continue
-                if grade["tier"] == "tool_verified" and not (isinstance(grade.get("receipt_ids"), list) and grade["receipt_ids"]):
-                    warnings.append(f"grader {grader['name']}: tool_verified for {fact} needs receipt_ids")
-                    continue
                 graded[fact] = grade
-    return graded, warnings
+    return graded, warnings, retry
 
 
 def _safe(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", name).lstrip(".") or "_"
 
 
-def _touch(path: str) -> None:
-    try:
-        os.utime(path, None)
-    except OSError:
-        pass
-
-
 class _Lock:
-    def __init__(self, path: str, now: Callable[[], float]) -> None:
-        self.path, self.now = path, now
+    """An OS file lock (msvcrt / fcntl) on the lock file: the OS drops it when the holder dies, so there is no
+    staleness guess and no takeover race. The file itself is just the lock's name."""
+
+    def __init__(self, path: str, now: Callable[[], float] = time.time) -> None:
+        self.path, self._handle = path, None
 
     def __enter__(self) -> "_Lock":
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-        for _ in range(2):
-            try:
-                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
-                try:
-                    age = self.now() - os.path.getmtime(self.path)
-                except OSError:
-                    continue
-                if age < LOCK_STALE_S:
-                    raise Locked(f"another pass holds {self.path}")
-                grave = f"{self.path}.stale.{os.getpid()}"
-                try:
-                    os.replace(self.path, grave)                   # atomic: only one taker wins the rename
-                    os.remove(grave)
-                except OSError:
-                    pass
-                continue
-            with os.fdopen(fd, "w") as handle:
-                handle.write(str(os.getpid()))
-            return self
-        raise Locked(f"could not take {self.path}")
+        handle = open(self.path, "a+b")
+        try:
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            handle.close()
+            raise Locked(f"another pass holds {self.path}") from exc
+        self._handle = handle
+        return self
 
     def __exit__(self, *exc: Any) -> None:
+        handle, self._handle = self._handle, None
+        if handle is None:
+            return
         try:
-            with open(self.path) as handle:
-                mine = handle.read().strip() == str(os.getpid())
-            if mine:
-                os.remove(self.path)
-        except OSError:
-            pass
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
 
 
 def _load_state(path: str) -> dict:
@@ -277,8 +271,9 @@ def run_pipeline(
                             entry["warning"] = f"findings written before this denial remain in Loci ({ledger}); retract them"
                             summary["errors"].append(f"{pid}: denied after earlier write; retract findings")
                     else:
-                        graded, warnings = _grades_for(project, policy, db, run_cmd)
+                        graded, warnings, retry = _grades_for(project, policy, db, run_cmd)
                         entry["grader_warnings"] = warnings
+                        entry["grader_retry"] = retry
                         sessions = os.path.join(workdir, "sessions", f"{_safe(pid)}.txt")
                         info = {**policy["run_info"], "cairn_project_title": project["title"]}
                         wrote = cairn_loci_writer.run(
@@ -297,9 +292,8 @@ def run_pipeline(
                             entry["labels_regrade_ignored"] = len(labelled["labels_regrade_ignored"])
                         elif graded:
                             entry["labels"] = "no session map yet"
-                    _touch(lock_path)
                     state["projects"][pid] = {"fingerprint": fp, "result": entry["result"], "at": now()}
-                    if entry["result"] == "written" and entry.get("grader_warnings"):
+                    if entry["result"] == "written" and entry.get("grader_warnings") and entry.get("grader_retry"):
                         state["projects"][pid]["result"] = "written_no_grade"   # grader failed: retried next pass
                     if entry["result"] == "written" and entry.get("labels") == "no session map yet":
                         state["projects"][pid]["result"] = "written_no_labels"   # retried next pass

@@ -171,18 +171,18 @@ def test_loci_unreachable_writes_nothing_and_reports_it(box):
     assert go(box, loci, start=lambda: None)["projects"]["p1"]["result"] == "written"      # retried next pass
 
 
-def test_a_held_lock_skips_the_pass_and_a_stale_one_is_taken_over(box):
+def test_a_held_lock_skips_the_pass_and_a_leftover_lock_file_does_not_block(box):
     tmp, work = box
     make_db(work / "cairn.sqlite", [("p1", "a", "completed", "g", "one")])
     lock = work / "pipeline.lock"
-    lock.write_text("123")
-    with pytest.raises(pl.Locked):
-        go(box, Loci())
-    old = time.time() - pl.LOCK_STALE_S - 10
-    os.utime(lock, (old, old))
+    with pl._Lock(str(lock)):
+        with pytest.raises(pl.Locked):
+            go(box, Loci())
     loci = Loci()
-    go(box, loci)
-    assert len(loci.calls) == 1 and not lock.exists()
+    go(box, loci)                       # the file from the crashed/finished holder is still there and does not block
+    assert lock.exists() and len(loci.calls) == 1
+    with pl._Lock(str(lock)):           # and it can be taken again after a pass
+        pass
 
 
 def test_the_collector_runs_first_and_its_failure_or_a_missing_database_is_reported(box):
@@ -234,8 +234,8 @@ def test_main_returns_one_on_errors_zero_when_clean_and_zero_when_locked(box, mo
     conn.commit()
     conn.close()
     assert pl.main(argv) == 1
-    (work / "pipeline.lock").write_text("1")
-    assert pl.main(argv) == 0 and json.loads(capsys.readouterr().out.splitlines()[-1])["skipped"]
+    with pl._Lock(str(work / "pipeline.lock")):
+        assert pl.main(argv) == 0 and json.loads(capsys.readouterr().out.splitlines()[-1])["skipped"]
 
 
 def test_a_policy_change_reprocesses_finished_projects(box):
@@ -316,11 +316,20 @@ def test_a_bad_grader_answer_is_ignored_not_fatal(box):
     assert entry["result"] == "written" and entry["ungraded"] == ["f001"] and "bad quality" in entry["grader_warnings"][0]
 
 
-def test_a_lock_is_only_removed_by_its_owner(box):
+def test_a_permanently_bad_grade_is_not_retried_forever_but_a_failed_grader_is(box):
     tmp, work = box
-    with pl._Lock(str(work / "pipeline.lock"), time.time):
-        (work / "pipeline.lock").write_text("not-my-pid")
-    assert (work / "pipeline.lock").read_text() == "not-my-pid"
+    make_db(work / "cairn.sqlite", [("p1", "shadow row fields", "completed", "g", "ans")])
+    bad = _grader_says({"f001": {"tier": "deterministic_derived", "quality": 2}})
+    assert go(box, Loci(), policy=_graded_policy(), run_cmd=bad)["projects"]["p1"]["result"] == "written"
+    assert go(box, Loci(), policy=_graded_policy(), run_cmd=bad)["projects"]["p1"] == {"result": "unchanged", "was": "written"}
+
+
+def test_a_tool_verified_grade_from_a_grader_is_not_accepted(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "shadow row fields", "completed", "g", "ans")])
+    claim = _grader_says({"f001": {"tier": "tool_verified", "quality": 1.0, "receipt_ids": ["invented"]}})
+    entry = go(box, Loci(), policy=_graded_policy(), run_cmd=claim)["projects"]["p1"]
+    assert entry["result"] == "written" and entry["ungraded"] == ["f001"] and entry["grades_stored"] == 0
 
 
 def test_a_store_that_landed_before_a_crash_is_adopted_through_the_pipeline_find(box):

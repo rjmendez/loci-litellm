@@ -125,7 +125,7 @@ def test_tool_verified_needs_receipts_and_passes_with_them(env):
     with pytest.raises(ValueError, match="needs receipt_ids"):
         go(env, rec, grades={"f1": {"tier": "tool_verified", "quality": 1.0}})
     assert rec.calls == []
-    go(env, rec, grades={"f1": {"tier": "tool_verified", "quality": 1.0, "receipt_ids": ["r1"]}})
+    go(env, rec, grades={"f1": {"tier": "tool_verified", "quality": 1.0, "receipt_ids": ["r1"]}}, receipt_ok=lambda r: True)
     assert rec.calls[2]["metadata"]["cairn_grade"]["receipt_ids"] == ["r1"]
 
 
@@ -485,9 +485,10 @@ def test_a_deep_chain_does_not_hit_the_recursion_limit(tmp_path):
 def test_a_changed_receipt_list_restores_the_grade_and_an_unknown_receipt_is_refused(env):
     rec = Recorder()
     g = lambda ids: {"f1": {"tier": "tool_verified", "quality": 1.0, "receipt_ids": ids}}
-    go(env, rec, grades=g(["r1"]))
-    assert go(env, rec, grades=g(["r1"]))["grades_stored"] == []
-    assert go(env, rec, grades=g(["r2"]))["grades_stored"] == ["f1"]
+    ok = lambda r: True
+    go(env, rec, grades=g(["r1"]), receipt_ok=ok)
+    assert go(env, rec, grades=g(["r1"]), receipt_ok=ok)["grades_stored"] == []
+    assert go(env, rec, grades=g(["r2"]), receipt_ok=ok)["grades_stored"] == ["f1"]
     with pytest.raises(ValueError, match="audit log does not know"):
         go(env, rec, grades=g(["ghost"]), receipt_ok=lambda r: r != "ghost")
 
@@ -519,3 +520,78 @@ def test_a_dry_run_reports_what_it_would_supersede(env):
     conn.commit()
     conn.close()
     assert go(env, rec, dry_run=True)["superseded"] == ["f1", "f2"]
+
+
+def test_a_tool_verified_grade_without_a_receipt_verifier_is_refused(env):
+    rec = Recorder()
+    with pytest.raises(ValueError, match="no receipt verifier"):
+        go(env, rec, grades={"f1": {"tier": "tool_verified", "quality": 1.0, "receipt_ids": ["invented"]}})
+    assert rec.calls == []
+
+
+def test_only_an_already_resolved_error_counts_as_done_not_any_error_with_already_in_it(env):
+    rec = Recorder()
+    go(env, rec)
+    for text, ok in (("finding_resolve did not confirm: already resolved", True),
+                     ("investigation already locked", False), ("connection already closed", False)):
+        ledger = json.loads((env[0] / "ledger.json").read_text())
+        ledger["pending_resolve"] = ["F1"]
+        (env[0] / "ledger.json").write_text(json.dumps(ledger))
+
+        def boom(**kw):
+            raise RuntimeError(text)
+
+        if ok:
+            w.run(env[1], "p", env[2], env[3], rec.store, resolve=boom)
+        else:
+            with pytest.raises(RuntimeError, match="already"):
+                w.run(env[1], "p", env[2], env[3], rec.store, resolve=boom)
+            assert json.loads((env[0] / "ledger.json").read_text())["pending_resolve"] == ["F1"]
+
+
+def test_a_marker_dropped_because_find_found_nothing_is_reported(env):
+    rec = Recorder()
+    ledger = {"facts": {}, "grades": {}, "pending_resolve": [], "inflight": {"fact:f1": {"key": "k", "prior": None}}}
+    (env[0] / "ledger.json").write_text(json.dumps(ledger))
+    summary = go(env, rec, find=lambda key: None)
+    assert summary["inflight_dropped"] == ["fact:f1"] and summary["stored"] == ["f1", "f2"]
+
+
+def test_an_inflight_prior_with_no_resolve_callable_is_refused_before_any_change(env):
+    rec = Recorder()
+    ledger = {"facts": {}, "grades": {}, "pending_resolve": [], "inflight": {"fact:f1": {"key": "k", "prior": "OLD"}}}
+    (env[0] / "ledger.json").write_text(json.dumps(ledger))
+    before = (env[0] / "ledger.json").read_text()
+    with pytest.raises(ValueError, match="resolve is None"):
+        w.run(env[1], "p", env[2], env[3], rec.store, find=lambda key: "NEW")
+    assert (env[0] / "ledger.json").read_text() == before and rec.calls == []
+
+
+def test_a_grade_left_behind_by_a_crash_after_the_fact_superseded_is_retired_on_the_next_run(env):
+    rec = Recorder()
+    grades = {"f1": {"tier": "human_authored", "quality": 0.5}}
+    go(env, rec, grades=grades)
+    conn = sqlite3.connect(env[1])
+    conn.execute("update facts set description='A2' where id='f1'")
+    conn.commit()
+    conn.close()
+    original = rec.resolve
+    seen = []
+
+    def die_on_grade_retire(**kw):
+        seen.append(kw["finding_id"])
+        if kw["finding_id"] == "F2":
+            raise Boom("died after f1 was superseded, before the grade loop")
+        original(**kw)
+
+    with pytest.raises(Boom):
+        w.run(env[1], "p", env[2], env[3], rec.store, resolve=die_on_grade_retire, grades=grades)
+    # grades omitted now (grader failed once): the stale grade of the OLD fact text must still be retired
+    summary = go(env, rec)
+    assert seen == ["F1", "F2"] and summary["grades_retired"] == ["f1"]
+    assert sorted(r["finding_id"] for r in rec.resolved) == ["F1", "F2", "F3"]
+
+
+def test_a_run_info_that_is_not_an_object_is_a_clear_error(env):
+    with pytest.raises(ValueError, match="JSON object"):
+        go(env, Recorder(), run_info=[1])

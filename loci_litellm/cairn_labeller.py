@@ -77,19 +77,26 @@ def load_grades(path: str) -> tuple:
 
 def load_sessions(path: str, salt: str = DEFAULT_SALT, stats: Optional[dict] = None) -> dict:
     """{router session hash: intent id} from sessions.txt; a `reason` task has no intent and is skipped.
-    A session id is matched in lower case (Claude Code sends lower case; the router hashes the string as sent). A
-    session that appears twice with different intents is ambiguous: it is dropped and reported."""
+    Each id is hashed as written and in lower case (the router hashes the string the client sent). A session that
+    appears twice with different intents (compared case-insensitively) is ambiguous: dropped and reported."""
     stats = stats if stats is not None else {}
     stats["sessions_ambiguous"] = []
     seen: dict = {}
+    raw: dict = {}
     with open(path, encoding="utf-8-sig", errors="replace") as handle:
         for line in handle:
             parts = line.split()
             if len(parts) >= 2 and parts[1] != "reason":
                 uuid = parts[0].lower()
+                raw.setdefault(uuid, set()).add(parts[0])
                 if seen.setdefault(uuid, parts[1]) != parts[1]:
                     stats["sessions_ambiguous"].append(uuid)
-    out = {session_hash(u, salt): i for u, i in seen.items() if u not in stats["sessions_ambiguous"]}
+    out = {}
+    for uuid, intent in seen.items():
+        if uuid in stats["sessions_ambiguous"]:
+            continue
+        for spelling in raw[uuid] | {uuid}:               # the router hashes the id as the client sent it
+            out[session_hash(spelling, salt)] = intent
     stats["sessions_loaded"] = len(out)
     return out
 
@@ -188,7 +195,8 @@ def run(
         if row.get("kind") == "decision" and row.get("decision_id"):
             decisions[row["decision_id"]] = row
         elif row.get("kind") == "outcome":
-            key = row.get("call_id") or row.get("decision_id") or json.dumps(row, sort_keys=True)
+            key = (row.get("decision_id"), row.get("call_id"), row.get("ts")) \
+                if (row.get("decision_id") or row.get("call_id")) else json.dumps(row, sort_keys=True)
             if key in seen_outcomes:                                      # a row in both .1 and the live file
                 stats["outcomes_duplicate"] += 1
                 continue
