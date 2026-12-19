@@ -237,8 +237,14 @@ def promote(plan: dict, ledger_path: str, store: Callable[..., Any], trusted_inv
 
 
 def _context(value: Any) -> str:
-    """investigation_start wants a string; the plan may hold the context as an object."""
-    return value if isinstance(value, str) else json.dumps(value, sort_keys=True)
+    """investigation_start wants a string, and the live MCP layer turns a string that is JSON text back into a
+    non-string (then refuses it). So any context that parses as JSON goes out as `context: <text>`."""
+    text = value if isinstance(value, str) else json.dumps(value, sort_keys=True)
+    try:
+        json.loads(text)
+    except ValueError:
+        return text
+    return f"context: {text}"
 
 
 def main(argv: Optional[list] = None) -> int:
