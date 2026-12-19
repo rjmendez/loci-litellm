@@ -323,3 +323,192 @@ def test_the_cli_writes_through_the_bound_loci_client_and_passes_grades_and_run_
     assert started == ["cairn-trials"] and summary["stored"] == ["f1", "f2"] and summary["grades_stored"] == ["f1"]
     assert rec.calls[0]["metadata"]["cairn"]["worker_image"] == "cairn-worker-slim:0.3"
     assert rec.calls[2]["numeric_confidence"] == 0.5
+
+
+# ---- second-review fixes -------------------------------------------------------------------------------
+
+def test_a_store_that_landed_but_never_answered_is_adopted_not_duplicated(env):
+    rec = Recorder()
+    landed = {}
+    original = rec.store
+
+    def lands_then_times_out(**kw):
+        fid = original(**kw)
+        landed[kw["metadata"]["cairn"]["idempotency_key"]] = fid
+        raise Boom("read timeout after the write")
+
+    with pytest.raises(Boom):
+        w.run(env[1], "p", env[2], env[3], lands_then_times_out, resolve=rec.resolve)
+    assert [c["source"] for c in rec.calls] == ["cairn:p/f1"]
+    summary = go(env, rec, find=landed.get)
+    assert summary["adopted"] == ["fact:f1"] and summary["stored"] == ["f2"]
+    assert [c["source"] for c in rec.calls] == ["cairn:p/f1", "cairn:p/f2"]          # f1 once, f2 once
+    assert rec.calls[1]["derived_from"] == ["F1"]                                    # the child cites the adopted id
+
+
+def test_a_store_that_never_landed_is_stored_again_after_find_says_no(env):
+    rec = Recorder()
+
+    def dies_before_write(**kw):
+        raise Boom("connection refused")
+
+    with pytest.raises(Boom):
+        w.run(env[1], "p", env[2], env[3], dies_before_write, resolve=rec.resolve)
+    summary = go(env, rec, find=lambda key: None)
+    assert summary["adopted"] == [] and summary["stored"] == ["f1", "f2"]
+
+
+def test_a_grade_that_landed_is_adopted_too(env):
+    rec = Recorder()
+    original = rec.store
+    landed = {}
+
+    def flaky(**kw):
+        fid = original(**kw)
+        if kw["source"].startswith("cairn-grade:"):
+            landed[kw["metadata"]["cairn_grade"]["idempotency_key"]] = fid
+            raise Boom("timeout")
+        return fid
+
+    grades = {"f1": {"tier": "human_authored", "quality": 0.5}}
+    with pytest.raises(Boom):
+        w.run(env[1], "p", env[2], env[3], flaky, resolve=rec.resolve, grades=grades)
+    n = len(rec.calls)
+    summary = go(env, rec, grades=grades, find=landed.get)
+    assert summary["adopted"] == ["grade:f1"] and summary["grades_stored"] == [] and len(rec.calls) == n
+
+
+def test_the_loci_connection_opens_only_after_the_local_checks_pass(env):
+    rec, opened = Recorder(), []
+    bad_manifest = env[0] / "no.json"
+    with pytest.raises(w.RestrictedRun):
+        w.run(env[1], "p", str(bad_manifest), env[3], rec.store, resolve=rec.resolve, start=lambda: opened.append(1))
+    assert opened == []
+    go(env, rec, start=lambda: opened.append(1))
+    assert opened == [1]
+
+
+def test_an_already_resolved_pending_finding_does_not_wedge_the_project(env):
+    rec = Recorder()
+    go(env, rec)
+    ledger = json.loads((env[0] / "ledger.json").read_text())
+    ledger["pending_resolve"] = ["F1"]
+    (env[0] / "ledger.json").write_text(json.dumps(ledger))
+
+    def already(**kw):
+        raise RuntimeError("finding_resolve did not confirm: already resolved")
+
+    summary = w.run(env[1], "p", env[2], env[3], rec.store, resolve=already)
+    assert summary["existing"] == ["f1", "f2"]
+    assert json.loads((env[0] / "ledger.json").read_text())["pending_resolve"] == []
+
+
+def test_a_resolve_failure_that_is_not_already_resolved_still_raises(env):
+    rec = Recorder()
+    go(env, rec)
+    ledger = json.loads((env[0] / "ledger.json").read_text())
+    ledger["pending_resolve"] = ["F1"]
+    (env[0] / "ledger.json").write_text(json.dumps(ledger))
+
+    def down(**kw):
+        raise RuntimeError("loci down")
+
+    with pytest.raises(RuntimeError, match="loci down"):
+        w.run(env[1], "p", env[2], env[3], rec.store, resolve=down)
+
+
+def test_the_old_grade_is_retired_when_its_fact_changes_and_nothing_grades_the_new_text(env):
+    rec = Recorder()
+    go(env, rec, grades={"f1": {"tier": "human_authored", "quality": 0.5}})
+    conn = sqlite3.connect(env[1])
+    conn.execute("update facts set description='A2' where id='f1'")
+    conn.commit()
+    conn.close()
+    summary = go(env, rec)
+    assert summary["grades_retired"] == ["f1"]
+    assert sorted(r["finding_id"] for r in rec.resolved) == ["F1", "F2", "F3"]    # old f1, old f2 (child), old grade
+    assert "f1" not in json.loads((env[0] / "ledger.json").read_text())["grades"]
+
+
+def test_a_ledger_of_another_project_is_refused(env):
+    rec = Recorder()
+    go(env, rec)
+    conn = sqlite3.connect(env[1])
+    conn.execute("update facts set project_id='q'")
+    conn.execute("update intents set project_id='q'")
+    conn.execute("update intent_sources set project_id='q'")
+    conn.commit()
+    conn.close()
+    manifest = env[0] / "mq.json"
+    manifest.write_text(json.dumps({"project": "q", "shareable": True}))
+    n = len(rec.calls)
+    with pytest.raises(ValueError, match="belongs to project 'p'"):
+        w.run(env[1], "q", str(manifest), env[3], rec.store, resolve=rec.resolve)
+    assert len(rec.calls) == n and rec.resolved == []
+
+
+def test_a_fact_with_two_intents_gets_the_union_of_their_sources_in_a_stable_order(env):
+    conn = sqlite3.connect(env[1])
+    conn.execute("insert into facts values ('f3','p','C')")
+    conn.executemany("insert into intents values (?,?,?,?,?)", [("i9", "p", "f3", "w", "x"), ("i4", "p", "f3", "w", "x")])
+    conn.executemany("insert into intent_sources values (?,?,?)", [("i9", "p", "f1"), ("i4", "p", "f2")])
+    conn.commit()
+    conn.close()
+    facts = {f["id"]: f for f in w.load_facts(env[1], "p")}
+    assert facts["f3"]["sources"] == ["f1", "f2"] and facts["f3"]["intent"] == "i4"
+
+
+def test_a_deep_chain_does_not_hit_the_recursion_limit(tmp_path):
+    conn = sqlite3.connect(tmp_path / "d.sqlite")
+    conn.executescript("""create table facts (id text, project_id text, description text);
+        create table intents (id text, project_id text, to_fact_id text, creator text, worker text);
+        create table intent_sources (intent_id text, project_id text, fact_id text);""")
+    n = 3000
+    for i in range(n):
+        conn.execute("insert into facts values (?,?,?)", (f"f{i:05d}", "p", "x"))
+        conn.execute("insert into intents values (?,?,?,?,?)", (f"i{i}", "p", f"f{i:05d}", "w", "x"))
+        if i:
+            conn.execute("insert into intent_sources values (?,?,?)", (f"i{i}", "p", f"f{i - 1:05d}"))
+    conn.commit()
+    conn.close()
+    ordered = [f["id"] for f in w.load_facts(str(tmp_path / "d.sqlite"), "p")]
+    assert ordered == [f"f{i:05d}" for i in range(n)]
+
+
+def test_a_changed_receipt_list_restores_the_grade_and_an_unknown_receipt_is_refused(env):
+    rec = Recorder()
+    g = lambda ids: {"f1": {"tier": "tool_verified", "quality": 1.0, "receipt_ids": ids}}
+    go(env, rec, grades=g(["r1"]))
+    assert go(env, rec, grades=g(["r1"]))["grades_stored"] == []
+    assert go(env, rec, grades=g(["r2"]))["grades_stored"] == ["f1"]
+    with pytest.raises(ValueError, match="audit log does not know"):
+        go(env, rec, grades=g(["ghost"]), receipt_ok=lambda r: r != "ghost")
+
+
+def test_a_secret_in_a_grade_receipt_or_the_project_name_is_refused(env):
+    rec = Recorder()
+    with pytest.raises(w.SecretInFact):
+        go(env, rec, grades={"f1": {"tier": "tool_verified", "quality": 1.0,
+                                     "receipt_ids": ["sk-ant-api03-" + "A" * 40]}})
+    assert rec.calls == []
+
+
+def test_the_cli_refuses_a_missing_grades_file_a_bad_run_info_and_a_remote_loci(env):
+    tmp, db, manifest, ledger = env
+    base = ["--db", db, "--project", "p", "--manifest", manifest, "--ledger", ledger]
+    with pytest.raises(FileNotFoundError):
+        w.main(base + ["--dry-run", "--grades", str(tmp / "nope.json")])
+    with pytest.raises(SystemExit):
+        w.main(base + ["--dry-run", "--run-info", "[1]"])
+    with pytest.raises(SystemExit):
+        w.main(base + ["--loci-url", "https://loci.example.org/mcp"])
+
+
+def test_a_dry_run_reports_what_it_would_supersede(env):
+    rec = Recorder()
+    go(env, rec)
+    conn = sqlite3.connect(env[1])
+    conn.execute("update facts set description='A2' where id='f1'")
+    conn.commit()
+    conn.close()
+    assert go(env, rec, dry_run=True)["superseded"] == ["f1", "f2"]

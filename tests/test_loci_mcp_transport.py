@@ -106,3 +106,77 @@ def test_an_unknown_store_argument_is_refused_not_dropped():
     with pytest.raises(LociError, match=r"no argument\(s\) \['bogus'\]"):
         client.store(investigation_id="i", finding_type="inferred", text="t", source="s", bogus=1)
     assert log == []
+
+
+def test_an_sse_stream_with_a_trailing_notification_still_returns_our_reply():
+    def handler(body, request):
+        if body.get("method") == "initialize":
+            return rpc(body, {}, **{"mcp-session-id": "S1"})
+        if body.get("method") == "notifications/initialized":
+            return httpx.Response(202)
+        result = tool_text({"stored": True, "finding_id": "FID9"})
+        reply = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result})
+        note = json.dumps({"jsonrpc": "2.0", "method": "notifications/message", "params": {"data": "log"}})
+        return httpx.Response(200, text=f"data: {reply}\n\ndata: {note}\n\n", headers={"content-type": "text/event-stream"})
+
+    client, _ = make(handler)
+    assert client.store(investigation_id="i", finding_type="inferred", text="t", source="s") == "FID9"
+
+
+def test_a_multi_line_sse_event_is_joined():
+    def handler(body, request):
+        if body.get("method") == "initialize":
+            return rpc(body, {}, **{"mcp-session-id": "S1"})
+        if body.get("method") == "notifications/initialized":
+            return httpx.Response(202)
+        text = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": tool_text({"started": True})}, indent=1)
+        lines = "".join(f"data: {line}\n" for line in text.splitlines())
+        return httpx.Response(200, text=lines + "\n", headers={"content-type": "text/event-stream"})
+
+    client, _ = make(handler)
+    assert client.start("i", "t") == {"started": True}
+
+
+def test_a_failed_initialized_notification_is_redone_and_a_lost_session_is_reopened():
+    state = {"fail_once": True, "inits": 0, "expire": False}
+
+    def handler(body, request):
+        method = body.get("method")
+        if method == "initialize":
+            state["inits"] += 1
+            return rpc(body, {}, **{"mcp-session-id": f"S{state['inits']}"})
+        if method == "notifications/initialized":
+            if state["fail_once"]:
+                state["fail_once"] = False
+                return httpx.Response(500, text="boom")
+            return httpx.Response(202)
+        if state["expire"] and request.headers.get("mcp-session-id") == "S2":
+            state["expire"] = False
+            return httpx.Response(404, text="unknown session")
+        return rpc(body, tool_text({"started": True}))
+
+    client, log = make(handler)
+    with pytest.raises(LociError, match="HTTP 500"):
+        client.start("i", "t")
+    assert client.start("i", "t") == {"started": True}
+    assert state["inits"] == 2 and [b.get("method") for b, _ in log if b.get("method") == "notifications/initialized"] == [
+        "notifications/initialized", "notifications/initialized"]
+    state["expire"] = True
+    assert client.start("i", "t") == {"started": True} and state["inits"] == 3
+
+
+def test_find_by_key_returns_the_finding_id_for_a_fact_or_a_grade_key_and_none_otherwise():
+    findings = [{"id": "A", "metadata": {"cairn": {"idempotency_key": "k1"}}},
+                {"id": "B", "metadata": {"cairn_grade": {"idempotency_key": "k2"}}},
+                {"id": "C", "metadata": None}]
+
+    def handler(body, request):
+        if body.get("method") == "initialize":
+            return rpc(body, {}, **{"mcp-session-id": "S1"})
+        if body.get("method") == "notifications/initialized":
+            return httpx.Response(202)
+        assert body["params"]["name"] == "investigation_load" and body["params"]["arguments"]["last_n_findings"] == 2000
+        return rpc(body, tool_text({"recent_findings": findings}))
+
+    client, _ = make(handler)
+    assert (client.find_by_key("i", "k1"), client.find_by_key("i", "k2"), client.find_by_key("i", "zz")) == ("A", "B", None)
