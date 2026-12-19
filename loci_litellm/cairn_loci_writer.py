@@ -32,6 +32,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import sys
 from urllib.parse import quote
@@ -52,6 +53,9 @@ class RestrictedRun(RuntimeError):
 
 class SecretInFact(ValueError):
     """A fact's text matches a secret pattern; nothing was written for it."""
+
+
+_ALREADY_RESOLVED = re.compile(r"already\s+(been\s+)?(resolved|superseded|retracted)", re.IGNORECASE)
 
 
 def _sha(text: str) -> str:
@@ -145,6 +149,7 @@ def _load_ledger(path: str) -> dict:
 
 
 def _save_ledger(path: str, ledger: dict) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as handle:
         json.dump(ledger, handle, sort_keys=True)
@@ -184,33 +189,38 @@ def _check_grade(fact: str, grade: Any) -> dict:
 def run(
     db_path: str, project: str, manifest_path: str, ledger_path: str, store: Callable[..., Any], *,
     resolve: Optional[Callable[..., Any]] = None, grades: Optional[dict] = None, dry_run: bool = False,
-    run_info: Optional[dict] = None, find: Optional[Callable[[str], Any]] = None,
+    run_info: Optional[dict] = None, allow: bool = False, find: Optional[Callable[[str], Any]] = None,
     start: Optional[Callable[[], Any]] = None, receipt_ok: Optional[Callable[[str], bool]] = None,
 ) -> dict:
     """Store the project's facts. `store(**kwargs)` returns the new Loci finding id; `resolve(investigation_id=...,
     finding_id=..., resolution="superseded")` retires an old one and is required when a fact changed since the
-    last run. `grades` is {fact: {"tier": ..., "quality": 0..1, "receipt_ids": [...]}}. `find(key)` returns the
-    Loci finding id of an earlier store with that idempotency key, or None. `start()` opens the Loci
+    last run. `allow=True` is the caller's own shareable decision (cairn_pipeline's policy); without it the
+    manifest must say so. `grades` is {fact: {"tier": ..., "quality": 0..1, "receipt_ids": [...]}}. `find(key)`
+    returns the Loci finding id of an earlier store with that idempotency key, or None. `start()` opens the Loci
     investigation and is called only after every local check passed. `receipt_ok(id)` says whether an audit
     receipt exists; a tool_verified grade with an unknown receipt is refused."""
-    manifest = _load_json(manifest_path, {})
-    if not (isinstance(manifest, dict) and manifest.get("project") == project and manifest.get("shareable") is True):
+    manifest = _load_json(manifest_path, {}) if manifest_path else {}
+    if not allow and not (isinstance(manifest, dict) and manifest.get("project") == project
+                          and manifest.get("shareable") is True):
         raise RestrictedRun(f"{project} is not marked shareable in {manifest_path}; nothing written")
     checked = {fact: _check_grade(fact, grade) for fact, grade in (grades or {}).items()}
-    info = dict(run_info or {})
-    if not isinstance(info, dict):
+    if run_info is not None and not isinstance(run_info, dict):
         raise ValueError("run_info must be a JSON object")
+    info = dict(run_info or {})
     facts = load_facts(db_path, project)
     for text in _strings([project, [f"{k}" for k in checked], [g["receipt_ids"] for g in checked.values()]]):
         if redact_secrets(text) != text:
             raise SecretInFact(f"the project name or a grade of {project} matches a secret pattern; nothing written")
-    if receipt_ok is not None:
-        for fact_id, grade in checked.items():
+    for fact_id, grade in checked.items():
+        if grade["tier"] == "tool_verified" and receipt_ok is None:
+            raise ValueError(f"grade of {fact_id!r} is tool_verified but no receipt verifier was given; "
+                             "a receipt id is not taken on trust")
+        if receipt_ok is not None:
             for receipt in grade["receipt_ids"] or []:
                 if not receipt_ok(receipt):
                     raise ValueError(f"grade of {fact_id!r} cites receipt {receipt!r}, which the audit log does not know")
     for fact in facts:                      # refuse before the first write: every string that leaves is checked
-        for text in _strings([fact["id"], fact["description"], fact["intent"], fact["creator"], fact["worker"], info]):
+        for text in _strings([fact["description"], fact["intent"], fact["creator"], fact["worker"], info]):
             if redact_secrets(text) != text:
                 raise SecretInFact(f"fact {fact['id']} of {project} (or its intent or run info) matches a secret "
                                    "pattern; nothing written")
@@ -221,7 +231,7 @@ def run(
     ledger["project"] = project
     stored = ledger["facts"]                # {fact id: {"key": ..., "finding_id": ...}}
     summary: dict = {"dry_run": dry_run, "project": project, "facts": len(facts), "stored": [], "existing": [],
-                     "superseded": [], "grades_stored": [], "grades_unstored": [], "adopted": [],
+                     "superseded": [], "grades_stored": [], "grades_unstored": [], "adopted": [], "inflight_dropped": [],
                      "ledger_only_facts": sorted(set(stored) - {f["id"] for f in facts}),
                      "grades_retired": [],
                      "unknown_sources": {f["id"]: f["unknown_sources"] for f in facts if f["unknown_sources"]}}
@@ -234,10 +244,11 @@ def run(
         try:
             resolve(investigation_id=INVESTIGATION_ID, finding_id=finding_id, resolution="superseded")
         except Exception as exc:
-            if "already" not in str(exc).lower():            # a repeat resolve of a finding Loci already retired is done
+            if not _ALREADY_RESOLVED.search(str(exc)):          # only Loci's own "already resolved" counts as done
                 raise
 
     if not dry_run and resolve is None and (ledger["pending_resolve"] or any(
+            mark.get("prior") for mark in ledger["inflight"].values()) or any(
             stored.get(f["id"]) and stored[f["id"]]["key"] != _key_of(project, f, stored) for f in facts)):
         raise ValueError("a stored fact changed and resolve is None; pass resolve so the old finding is retired")
     if not dry_run and start is not None:
@@ -256,6 +267,8 @@ def run(
                     ledger["pending_resolve"].append(mark["prior"])
                 table[fact_id] = {"key": mark["key"], "finding_id": landed}
                 summary["adopted"].append(slot)
+            else:
+                summary["inflight_dropped"].append(slot)           # not found in Loci: stored again below
             del ledger["inflight"][slot]
             save()
         for finding_id in list(ledger["pending_resolve"]):
@@ -297,8 +310,12 @@ def run(
             save()
             summary["superseded"].append(fact["id"])
         summary["stored"].append(fact["id"])
-    for fact_id in sorted(set(summary["superseded"]) - set(checked)):    # the fact changed and nothing grades the new text
+    for fact_id in sorted(f for f, g in list(ledger["grades"].items())    # the fact changed; nothing grades the new text
+                          if f not in checked and f in stored and g.get("fact_key") not in (None, stored[f]["key"])
+                          or f in summary["superseded"] and f not in checked):
         old = ledger["grades"].pop(fact_id, None)
+        if dry_run:
+            summary["grades_retired"].append(fact_id)
         if old and not dry_run:
             ledger["pending_resolve"].append(old["finding_id"])
             save()
@@ -329,7 +346,7 @@ def run(
             numeric_confidence=grade["quality"], tags=f"cairn,{project},grade",
             metadata={"cairn_grade": {"project_id": project, "fact_id": fact_id, "idempotency_key": gkey, **extra}},
         )
-        ledger["grades"][fact_id] = {"key": gkey, "finding_id": grade_id}
+        ledger["grades"][fact_id] = {"key": gkey, "finding_id": grade_id, "fact_key": stored[fact_id]["key"]}
         del ledger["inflight"][f"grade:{fact_id}"]
         if prior_grade:
             ledger["pending_resolve"].append(prior_grade["finding_id"])

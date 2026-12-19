@@ -142,8 +142,8 @@ class LociMcp:
         return str(data["finding_id"])
 
     def find_by_key(self, investigation_id: str, key: str) -> Optional[str]:
-        """The id of the finding whose metadata idempotency_key is `key`, else None (looks at the last 2000)."""
-        data = self.call("investigation_load", investigation_id=investigation_id, last_n_findings=2000)
+        """The id of the finding whose metadata idempotency_key is `key`, else None (looks at the last 5000)."""
+        data = self.call("investigation_load", investigation_id=investigation_id, last_n_findings=5000)
         for finding in data.get("recent_findings") or []:
             meta = finding.get("metadata") or {}
             for block in ("cairn", "cairn_grade"):
