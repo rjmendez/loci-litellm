@@ -266,13 +266,14 @@ def test_promote_into_quarantine_is_refused(tmp_path, target):
 def test_main_runs_plan_and_promotes_via_the_transport(tmp_path, monkeypatch):
     class Client:
         calls = []
+        contexts = []
 
         def __init__(self, url):
             self.n = 0
 
         def start(self, inv, title, context=""):
-            assert isinstance(context, str)          # the live tool refuses an object here
             Client.calls.append(("start", inv))
+            Client.contexts.append(context)
 
         def store(self, **kw):
             self.n += 1
@@ -292,6 +293,31 @@ def test_main_runs_plan_and_promotes_via_the_transport(tmp_path, monkeypatch):
     assert [c for c in Client.calls if c[0] == "store" and c[1] == TRUSTED] == [
         ("store", TRUSTED, "A is 1"), ("store", TRUSTED, "grade pass (claim run:0:abc0)")]
     assert Client.calls[0] == ("start", INV)
+    assert Client.contexts[0] == '{"kind": "agent_run_quarantine", "run_id": "run"}'      # the live tool wants a string
+
+
+def test_main_passes_a_string_context_unchanged(tmp_path, monkeypatch):
+    contexts = []
+
+    class Client:
+        def __init__(self, url):
+            pass
+
+        def start(self, inv, title, context=""):
+            contexts.append(context)
+
+        def store(self, **kw):
+            return "id"
+
+        def find_by_key(self, inv, key):
+            return None
+
+    import loci_litellm.loci_mcp_transport as tr
+    monkeypatch.setattr(tr, "LociMcp", Client)
+    plan_f = tmp_path / "plan.json"
+    plan_f.write_text(json.dumps(make_plan()))            # make_plan's context is already the string "{}"
+    assert loop.main(["--plan", str(plan_f), "--ledger", str(tmp_path / "l.json")]) == 0
+    assert contexts == ["{}"]
 
 
 def test_find_by_key_sees_a_top_level_idempotency_key(monkeypatch):
