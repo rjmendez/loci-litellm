@@ -658,10 +658,14 @@ class LabelFeed:
         self.invalid = 0
         self.read_errors = 0
         self.replaced = 0
+        self.retracted_skipped = 0     # labels never applied because a retraction line named them
+        self.retracted_live = 0        # labels already applied when their retraction arrived: they stay in the
+        #                                cells until the router restarts and replays the file
         self._identity: Optional[tuple] = None
         self._head = b""
         self._offset = 0
         self._seen: set = set()
+        self._retracted: set = set()
         self._last: Optional[float] = None
 
     def poll(self, cells: "CellStore", now: float, force: bool = False) -> int:
@@ -696,14 +700,29 @@ class LabelFeed:
             self._head = head
         self._offset += end + 1
         applied = 0
-        for raw in chunk[:end].split(b"\n"):
-            if raw.strip():
-                applied += self._apply(cells, raw)
+        lines = [raw for raw in chunk[:end].split(b"\n") if raw.strip()]
+        for raw in lines:                                     # retractions first: a label and its retraction in
+            self._note_retraction(raw)                        # one read (a replay) never reaches the cells
+        for raw in lines:
+            applied += self._apply(cells, raw)
         return applied
+
+    def _note_retraction(self, raw: bytes) -> None:
+        try:
+            item = json.loads(raw)
+        except ValueError:
+            return
+        if isinstance(item, dict) and item.get("retract") is True and isinstance(item.get("label_id"), str) \
+                and item["label_id"] and item["label_id"] not in self._retracted:
+            self._retracted.add(item["label_id"])
+            if item["label_id"] in self._seen:
+                self.retracted_live += 1
 
     def _apply(self, cells: "CellStore", raw: bytes) -> int:
         try:
             item = json.loads(raw)
+            if isinstance(item, dict) and item.get("retract") is True:
+                return 0                                      # a retraction line, handled in _note_retraction
             label_id, arm = item["label_id"], item["arm"]
             task_class, tier, quality = item["task_class"], item["tier"], item["quality"]
             if not all(isinstance(v, str) and v for v in (label_id, arm, task_class, tier)):
@@ -713,6 +732,9 @@ class LabelFeed:
         except (ValueError, KeyError, TypeError) as exc:
             self.invalid += 1
             logger.debug("loci colony_router: invalid label skipped: %r", exc)
+            return 0
+        if label_id in self._retracted:
+            self.retracted_skipped += 1
             return 0
         if label_id in self._seen:
             self.duplicate += 1

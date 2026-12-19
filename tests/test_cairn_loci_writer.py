@@ -649,3 +649,118 @@ def test_a_receipt_id_with_surrounding_spaces_is_refused_before_any_write(env, r
         go(env, rec, grades={"f1": {"tier": "tool_verified", "quality": 1.0, "receipt_ids": receipts}},
            receipt_ok=lambda r: True)
     assert rec.calls == []
+
+
+def _ledger(path):
+    return json.loads(open(path, encoding="utf-8").read())
+
+
+def test_retract_resolves_every_finding_as_superseded_and_moves_the_entries(env):
+    rec = Recorder()
+    go(env, rec, grades={"f1": {"tier": "deterministic_derived", "quality": 1.0}})
+    ledger = env[3]
+    before = _ledger(ledger)
+    ids = sorted({e["finding_id"] for e in before["facts"].values()} | {e["finding_id"] for e in before["grades"].values()})
+    done = w.retract(ledger, rec.resolve, project="p", reason="restricted now", now=lambda: 5.0)
+    assert done["facts"] == ["f1", "f2"] and sorted(done["findings"]) == ids
+    assert sorted(r["finding_id"] for r in rec.resolved) == ids
+    assert {r["resolution"] for r in rec.resolved} == {"superseded"}
+    after = _ledger(ledger)
+    assert after["facts"] == {} and after["grades"] == {} and after["pending_resolve"] == []
+    assert after["retracted"]["f1"]["reason"] == "restricted now" and after["retracted"]["f1"]["at"] == 5.0
+
+
+def test_retract_of_chosen_facts_leaves_the_others_stored(env):
+    rec = Recorder()
+    go(env, rec)
+    done = w.retract(env[3], rec.resolve, project="p", reason="deleted", fact_ids=["f2"])
+    after = _ledger(env[3])
+    assert done["facts"] == ["f2"] and list(after["facts"]) == ["f1"] and list(after["retracted"]) == ["f2"]
+    assert len(rec.resolved) == 1
+
+
+def test_a_retract_that_dies_mid_way_is_finished_by_the_rerun(env):
+    rec = Recorder()
+    go(env, rec)
+    seen = []
+
+    def dying(**kw):
+        seen.append(kw["finding_id"])
+        if len(seen) == 2:
+            raise RuntimeError("loci down")
+
+    with pytest.raises(RuntimeError, match="loci down"):
+        w.retract(env[3], dying, project="p", reason="r")
+    mid = _ledger(env[3])
+    assert mid["facts"] == {} and len(mid["pending_resolve"]) == 1               # the plan survived the crash
+    w.retract(env[3], rec.resolve, project="p", reason="r")
+    assert [r["finding_id"] for r in rec.resolved] == mid["pending_resolve"]
+    assert _ledger(env[3])["pending_resolve"] == []
+
+
+def test_retract_refuses_a_ledger_of_another_project(env):
+    rec = Recorder()
+    go(env, rec)
+    with pytest.raises(ValueError, match="belongs to project 'p', not 'q'"):
+        w.retract(env[3], rec.resolve, project="q", reason="r")
+    assert rec.resolved == [] and len(_ledger(env[3])["facts"]) == 2
+
+
+def test_retract_treats_loci_already_resolved_as_done_but_not_other_errors(env):
+    rec = Recorder()
+    go(env, rec)
+
+    def already(**kw):
+        raise RuntimeError("finding is already resolved")
+
+    w.retract(env[3], already, project="p", reason="r")
+    assert _ledger(env[3])["pending_resolve"] == []
+    rec2 = Recorder()
+    go(env, rec2)                                                                # fresh facts after the retraction
+    assert len(_ledger(env[3])["facts"]) == 2
+
+    def broken(**kw):
+        raise RuntimeError("500 server error")
+
+    with pytest.raises(RuntimeError, match="500 server error"):
+        w.retract(env[3], broken, project="p", reason="r")
+    assert len(_ledger(env[3])["pending_resolve"]) == 2
+
+
+def test_a_store_in_flight_is_never_adopted_as_a_finding_that_was_retracted(env):
+    rec = Recorder()
+    go(env, rec)
+    old = _ledger(env[3])["facts"]["f1"]["finding_id"]
+    key = _ledger(env[3])["facts"]["f1"]["key"]
+    w.retract(env[3], rec.resolve, project="p", reason="r", fact_ids=["f1"])
+    ledger = _ledger(env[3])
+    ledger["inflight"]["fact:f1"] = {"key": key, "prior": None}
+    open(env[3], "w", encoding="utf-8").write(json.dumps(ledger))
+    summary = go(env, rec, find=lambda k: old)
+    assert summary["adopted"] == [] and summary["inflight_dropped"] == ["fact:f1"]
+    assert _ledger(env[3])["facts"]["f1"]["finding_id"] != old
+    positive = go(env, rec, find=lambda k: "FX")
+    assert positive["adopted"] == []                                         # nothing in flight left to adopt
+
+
+def test_a_store_in_flight_is_adopted_when_the_found_finding_was_not_retracted(env):
+    rec = Recorder()
+    go(env, rec)
+    ledger = _ledger(env[3])
+    key = ledger["facts"].pop("f1")["key"]
+    ledger["inflight"]["fact:f1"] = {"key": key, "prior": None}
+    open(env[3], "w", encoding="utf-8").write(json.dumps(ledger))
+    summary = go(env, rec, find=lambda k: "FOUND")
+    assert summary["adopted"] == ["fact:f1"] and _ledger(env[3])["facts"]["f1"]["finding_id"] == "FOUND"
+
+
+def test_a_fact_retracted_twice_remembers_both_findings(env):
+    rec = Recorder()
+    go(env, rec)
+    first = _ledger(env[3])["facts"]["f1"]["finding_id"]
+    w.retract(env[3], rec.resolve, project="p", reason="r1", fact_ids=["f1"])
+    go(env, rec)
+    second = _ledger(env[3])["facts"]["f1"]["finding_id"]
+    assert second != first
+    w.retract(env[3], rec.resolve, project="p", reason="r2", fact_ids=["f1"])
+    assert _ledger(env[3])["retracted"]["f1"]["findings"] == [first, second]

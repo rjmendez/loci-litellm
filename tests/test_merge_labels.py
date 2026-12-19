@@ -841,3 +841,38 @@ def test_a_second_outcome_for_the_same_call_does_not_inherit_the_decision_again(
     assert second == {"attested_client": "hermes" if governor_id else "", "session_hash": "",
                       "task_class": "unclassified", "tier": "-", "decision_id": None}
     assert callback.router.stats()["unmatched_outcomes"] == 1
+
+
+def retract_line(label_id: str) -> dict:
+    return {"label_id": label_id, "retract": True, "kind": "cairn_label_retract"}
+
+
+def test_a_retracted_label_is_not_applied_when_a_new_router_replays_the_file(tmp_path: Path) -> None:
+    path = tmp_path / "labels.jsonl"
+    write_labels(path, [label("L1"), label("L2", arm="arm-b", quality=0.0), retract_line("L2")])
+    router = make_router(Clock(), labels=LabelFeed(str(path), weight=10.0, interval_s=30.0))
+    assert router.cells.posterior("arm-a", "build", "-") == (11.0, 1.0)             # positive twin: L1 still applies
+    assert router.cells.posterior("arm-b", "build", "-") == (1.0, 1.0)              # L2 never applied
+    assert (router.stats()["labels_applied"], router.labels.retracted_skipped, router.labels.retracted_live) == (1, 1, 0)
+
+
+def test_a_retraction_that_precedes_its_label_in_the_file_still_wins(tmp_path: Path) -> None:
+    path = tmp_path / "labels.jsonl"
+    write_labels(path, [retract_line("L1"), label("L1")])
+    router = make_router(Clock(), labels=LabelFeed(str(path), weight=10.0, interval_s=30.0))
+    assert router.cells.posterior("arm-a", "build", "-") == (1.0, 1.0)
+    assert router.labels.applied == 0 and router.labels.retracted_skipped == 1
+
+
+def test_a_retraction_arriving_after_the_label_was_applied_is_counted_not_silently_dropped(tmp_path: Path) -> None:
+    path = tmp_path / "labels.jsonl"
+    write_labels(path, [label("L1")])
+    clock = Clock()
+    live = make_router(clock, labels=LabelFeed(str(path), weight=10.0, interval_s=30.0))
+    write_labels(path, [retract_line("L1")], mode="a")
+    clock.now += 30.0
+    live.ingest_labels()
+    assert live.labels.retracted_live == 1
+    assert live.cells.posterior("arm-a", "build", "-") == (11.0, 1.0)               # live cells keep it until restart
+    restarted = make_router(Clock(), labels=LabelFeed(str(path), weight=10.0, interval_s=30.0))
+    assert restarted.cells.posterior("arm-a", "build", "-") == (1.0, 1.0)           # the restart drops it

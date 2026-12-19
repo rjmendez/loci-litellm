@@ -40,7 +40,7 @@ from urllib.parse import quote
 from loci_litellm.colony_router import DEFAULT_SALT, LABELS_FILE, ROWS_FILE, session_hash
 from loci_litellm.fileutil import append_line
 
-__all__ = ["label_id", "load_grades", "load_sessions", "intent_facts", "run", "main"]
+__all__ = ["label_id", "load_grades", "load_sessions", "intent_facts", "retract_labels", "run", "main"]
 
 
 def label_id(project: str, fact: str, task_class: str, tier: str, arm: str) -> str:
@@ -136,6 +136,45 @@ def _rows(paths: Iterable[str], stats: dict) -> Iterable[dict]:
                     yield row
 
 
+RETRACTED = ("retracted", False)      # a label_id with a retraction line: it is never written again
+
+
+def retract_labels(project: str, labels_path: str, reason: str, facts: Optional[Iterable[str]] = None,
+                   now: float = 0.0) -> dict:
+    """Append a retraction line for every cairn label of `project` (only the given `facts`, or all) that has none.
+    The router skips a retracted label when it replays the file and counts one it had already applied
+    (`retracted_live`); the evidence leaves the live cells at the next router restart. Returns
+    {"retracted": [label ids], "already": n}."""
+    wanted = None if facts is None else set(facts)
+    labels: dict = {}
+    done: set = set()
+    try:
+        with open(labels_path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(item, dict) or not item.get("label_id"):
+                    continue
+                if item.get("retract") is True:
+                    done.add(item["label_id"])
+                elif item.get("kind") == "cairn_label" and item.get("project") == project \
+                        and (wanted is None or item.get("fact") in wanted):
+                    labels[item["label_id"]] = item.get("fact")
+    except FileNotFoundError:
+        return {"retracted": [], "already": 0}
+    todo = sorted(lid for lid in labels if lid not in done)
+    if todo:
+        _end_the_partial_line(labels_path)
+        stamp = now or time.time()
+        for lid in todo:
+            append_line(labels_path, json.dumps(
+                {"label_id": lid, "retract": True, "kind": "cairn_label_retract", "project": project,
+                 "fact": labels[lid], "reason": reason[:300], "ts": stamp}, separators=(",", ":"), sort_keys=True))
+    return {"retracted": todo, "already": len(labels) - len(todo)}
+
+
 def _is_attested(value: object) -> bool:
     """The router writes the client name (a string) or ''/False; the words false/0/no are not a client."""
     if value is True:
@@ -154,7 +193,10 @@ def _existing(path: str) -> dict:
                 except ValueError:
                     continue
                 if isinstance(item, dict) and item.get("label_id"):
-                    found[item["label_id"]] = (item.get("quality"), item.get("attested") is True)
+                    if item.get("retract") is True:
+                        found[item["label_id"]] = RETRACTED
+                    elif found.get(item["label_id"]) is not RETRACTED:
+                        found[item["label_id"]] = (item.get("quality"), item.get("attested") is True)
     except FileNotFoundError:
         pass
     return found
@@ -210,7 +252,7 @@ def run(
                      "calls_joined": 0, "calls_unattested_skipped": 0, "calls_failed": 0,
                      "graded_facts_without_calls": [], "graded_facts_not_in_cairn": sorted(
                          f for f in grades if f not in set(produced.values())),
-                     "labels_regrade_ignored": [], "labels_attestation_upgrade_needed": [], "calls_unclassified_skipped": 0,
+                     "labels_regrade_ignored": [], "labels_attestation_upgrade_needed": [], "labels_retracted_skipped": 0, "calls_unclassified_skipped": 0,
                      "sessions_loaded": sess_stats["sessions_loaded"], "sessions_ambiguous": sess_stats["sessions_ambiguous"],
                      "sessions_intent_without_fact": sorted({i for i in session_intent.values() if i not in produced}),
                      "sessions_without_calls": 0, "hint": None, "labels_new": 0, "labels_existing": 0, "labels": [], **stats}
@@ -248,6 +290,9 @@ def run(
     existing = _existing(labels_path)
     for (fact, task_class, tier, arm), (calls, attested) in sorted(usage.items()):
         lid = label_id(project, fact, task_class, tier, arm)
+        if existing.get(lid) is RETRACTED:                        # withdrawn: a retracted label stays retracted
+            summary["labels_retracted_skipped"] += 1
+            continue
         if lid in existing:
             summary["labels_existing"] += 1
             written, was_attested = existing[lid]
