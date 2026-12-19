@@ -288,3 +288,10 @@ def test_two_real_outcomes_sharing_a_caller_chosen_call_id_both_count(bundle):
             out("a", "same", 1)]
     summary = run(bundle, rows)
     assert summary["calls_joined"] == 2 and summary["outcomes_duplicate"] == 1
+
+
+def test_a_utf16_sessions_file_is_an_error_not_silently_empty(bundle):
+    tmp = bundle[0]
+    (tmp / "sessions.txt").write_bytes(f"{UUID_I001} i001\n".encode("utf-16"))
+    with pytest.raises(ValueError, match="UTF-16"):
+        run(bundle, [decision("a", UUID_I001), outcome("a", "arm-a")])
