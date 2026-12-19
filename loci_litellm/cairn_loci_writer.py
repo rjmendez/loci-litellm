@@ -9,8 +9,12 @@ Rules:
     separate finding that cites the fact, with tier `human_authored` or `deterministic_derived`. A
     `tool_verified` grade needs `receipt_ids` from the audit log, else the write is refused.
   * Default deny: a run is written only when its manifest says `{"project": ..., "shareable": true}`. A restricted
-    run (data that no shared or hosted Loci may hold) raises `RestrictedRun` before any call.
+    run (data that no shared or hosted Loci may hold) raises `RestrictedRun` before any Loci call (the CLI
+    opens the Loci connection only after the manifest, secret and ledger checks pass).
   * Fact text with a secret (loci_litellm.redact.redact_secrets changes it) is refused, not stored redacted.
+  * Write-ahead: the ledger records an `inflight` marker BEFORE each store. If a run died or timed out between
+    the store and the ledger save, the next run asks Loci (`find(key)`) whether the finding landed and adopts it
+    instead of storing it twice. Without a `find` callable the marker is dropped and the fact is stored again.
   * Loci has no idempotency, so a ledger (JSON file, saved atomically after EVERY write) holds one key per stored
     fact: sha256(project, fact, sha256(description), parent finding ids). A rerun stores nothing; a changed
     description or a superseded parent stores a new finding and resolves the old one as superseded. A crash
@@ -64,9 +68,11 @@ def load_facts(db_path: str, project: str) -> list:
     conn = sqlite3.connect("file:" + quote(os.path.abspath(db_path).replace("\\", "/")) + "?mode=ro", uri=True)
     try:
         facts = dict(conn.execute("select id, description from facts where project_id=?", (project,)).fetchall())
-        intents = {row[1]: row for row in conn.execute(
-            "select id, to_fact_id, creator, worker from intents where project_id=? and to_fact_id is not null",
-            (project,))}
+        intents: dict = {}
+        for row in conn.execute(
+                "select id, to_fact_id, creator, worker from intents where project_id=? and to_fact_id is not null "
+                "order by id", (project,)):
+            intents.setdefault(row[1], []).append(row)
         sources: dict = {}
         for iid, fid in conn.execute("select intent_id, fact_id from intent_sources where project_id=?", (project,)):
             sources.setdefault(iid, []).append(fid)
@@ -76,9 +82,10 @@ def load_facts(db_path: str, project: str) -> list:
     for fid, description in facts.items():
         if fid in ("origin", "goal"):
             continue
-        row = intents.get(fid)
+        rows = intents.get(fid, [])
+        row = rows[0] if rows else None                   # the lowest intent id names the fact; sources are the union
         iid = row[0] if row else None
-        deps = [s for s in sources.get(iid, []) if s not in ("origin", "goal")]
+        deps = sorted({s for r in rows for s in sources.get(r[0], []) if s not in ("origin", "goal")})
         unknown = [s for s in deps if s not in facts]
         deps = [s for s in deps if s in facts]            # a source fact of another project is not a parent
         items[fid] = {"id": fid, "description": description or "", "intent": iid, "creator": row[2] if row else None,
@@ -86,19 +93,25 @@ def load_facts(db_path: str, project: str) -> list:
                       "unknown_sources": unknown}
     ordered: list = []
     seen: set = set()
-
-    def visit(fid: str, stack: tuple = ()) -> None:
-        if fid in seen or fid not in items:
-            return
-        if fid in stack:
-            raise ValueError(f"cycle in Cairn facts at {fid}")
-        for dep in items[fid]["sources"]:
-            visit(dep, stack + (fid,))
-        seen.add(fid)
-        ordered.append(items[fid])
-
-    for fid in sorted(items):
-        visit(fid)
+    for root in sorted(items):                                # iterative DFS: a deep chain must not hit the recursion limit
+        if root in seen:
+            continue
+        stack = [(root, iter(items[root]["sources"]))]
+        on_path = {root}
+        while stack:
+            fid, deps = stack[-1]
+            for dep in deps:
+                if dep in on_path:
+                    raise ValueError(f"cycle in Cairn facts at {dep}")
+                if dep not in seen and dep in items:
+                    stack.append((dep, iter(items[dep]["sources"])))
+                    on_path.add(dep)
+                    break
+            else:
+                stack.pop()
+                on_path.discard(fid)
+                seen.add(fid)
+                ordered.append(items[fid])
     return ordered
 
 
@@ -125,6 +138,9 @@ def _load_ledger(path: str) -> dict:
     data.setdefault("facts", {})
     data.setdefault("grades", {})
     data.setdefault("pending_resolve", [])
+    if not isinstance(data.get("inflight", {}), dict):
+        raise ValueError(f"ledger {path} has the wrong shape; fix or move it, nothing written")
+    data.setdefault("inflight", {})
     return data
 
 
@@ -163,34 +179,54 @@ def _check_grade(fact: str, grade: Any) -> dict:
     if tier == "tool_verified" and not (isinstance(receipts, list) and receipts
                                         and all(isinstance(r, str) and r for r in receipts)):
         raise ValueError(f"a tool_verified grade for {fact!r} needs receipt_ids (a list of audit receipt ids)")
-    return {"tier": tier, "quality": float(quality), "receipt_ids": receipts}
+    return {"tier": tier, "quality": float(quality), "receipt_ids": receipts if tier == "tool_verified" else None}
 
 
 def run(
     db_path: str, project: str, manifest_path: str, ledger_path: str, store: Callable[..., Any], *,
     resolve: Optional[Callable[..., Any]] = None, grades: Optional[dict] = None, dry_run: bool = False,
-    run_info: Optional[dict] = None, allow: bool = False,
+    run_info: Optional[dict] = None, allow: bool = False, find: Optional[Callable[[str], Any]] = None,
+    start: Optional[Callable[[], Any]] = None, receipt_ok: Optional[Callable[[str], bool]] = None,
 ) -> dict:
     """Store the project's facts. `store(**kwargs)` returns the new Loci finding id; `resolve(investigation_id=...,
     finding_id=..., resolution="superseded")` retires an old one and is required when a fact changed since the
     last run. `allow=True` is the caller's own shareable decision (cairn_pipeline's policy); without it the
-    manifest must say so. `grades` is {fact: {"tier": ..., "quality": 0..1, "receipt_ids": [...]}}."""
+    manifest must say so. `grades` is {fact: {"tier": ..., "quality": 0..1, "receipt_ids": [...]}}. `find(key)`
+    returns the Loci finding id of an earlier store with that idempotency key, or None. `start()` opens the Loci
+    investigation and is called only after every local check passed. `receipt_ok(id)` says whether an audit
+    receipt exists; a tool_verified grade with an unknown receipt is refused."""
     manifest = _load_json(manifest_path, {}) if manifest_path else {}
     if not allow and not (isinstance(manifest, dict) and manifest.get("project") == project
                           and manifest.get("shareable") is True):
         raise RestrictedRun(f"{project} is not marked shareable in {manifest_path}; nothing written")
     checked = {fact: _check_grade(fact, grade) for fact, grade in (grades or {}).items()}
     info = dict(run_info or {})
+    if not isinstance(info, dict):
+        raise ValueError("run_info must be a JSON object")
     facts = load_facts(db_path, project)
+    for text in _strings([project, [f"{k}" for k in checked], [g["receipt_ids"] for g in checked.values()]]):
+        if redact_secrets(text) != text:
+            raise SecretInFact(f"the project name or a grade of {project} matches a secret pattern; nothing written")
+    if receipt_ok is not None:
+        for fact_id, grade in checked.items():
+            for receipt in grade["receipt_ids"] or []:
+                if not receipt_ok(receipt):
+                    raise ValueError(f"grade of {fact_id!r} cites receipt {receipt!r}, which the audit log does not know")
     for fact in facts:                      # refuse before the first write: every string that leaves is checked
-        for text in _strings([fact["description"], fact["intent"], fact["creator"], fact["worker"], info]):
+        for text in _strings([fact["id"], fact["description"], fact["intent"], fact["creator"], fact["worker"], info]):
             if redact_secrets(text) != text:
                 raise SecretInFact(f"fact {fact['id']} of {project} (or its intent or run info) matches a secret "
                                    "pattern; nothing written")
     ledger = _load_ledger(ledger_path)
+    if ledger.get("project") not in (None, project):
+        raise ValueError(f"ledger {ledger_path} belongs to project {ledger['project']!r}, not {project!r}; "
+                         "use one ledger per project, nothing written")
+    ledger["project"] = project
     stored = ledger["facts"]                # {fact id: {"key": ..., "finding_id": ...}}
     summary: dict = {"dry_run": dry_run, "project": project, "facts": len(facts), "stored": [], "existing": [],
-                     "superseded": [], "grades_stored": [], "grades_unstored": [],
+                     "superseded": [], "grades_stored": [], "grades_unstored": [], "adopted": [],
+                     "ledger_only_facts": sorted(set(stored) - {f["id"] for f in facts}),
+                     "grades_retired": [],
                      "unknown_sources": {f["id"]: f["unknown_sources"] for f in facts if f["unknown_sources"]}}
 
     def save() -> None:
@@ -198,13 +234,34 @@ def run(
             _save_ledger(ledger_path, ledger)
 
     def retire(finding_id: str) -> None:
-        resolve(investigation_id=INVESTIGATION_ID, finding_id=finding_id, resolution="superseded")
+        try:
+            resolve(investigation_id=INVESTIGATION_ID, finding_id=finding_id, resolution="superseded")
+        except Exception as exc:
+            if "already" not in str(exc).lower():            # a repeat resolve of a finding Loci already retired is done
+                raise
 
     if not dry_run and resolve is None and (ledger["pending_resolve"] or any(
             stored.get(f["id"]) and stored[f["id"]]["key"] != _key_of(project, f, stored) for f in facts)):
         raise ValueError("a stored fact changed and resolve is None; pass resolve so the old finding is retired")
+    if not dry_run and start is not None:
+        start()                                                 # only now: every local check has passed
     if not dry_run:
         for finding_id in list(ledger["pending_resolve"]):      # a crash between store and resolve last time
+            retire(finding_id)
+            ledger["pending_resolve"].remove(finding_id)
+            save()
+        for slot, mark in sorted(ledger["inflight"].items()):   # a store that may or may not have landed
+            landed = find(mark["key"]) if find is not None else None
+            kind, fact_id = slot.split(":", 1)
+            if landed:
+                table = ledger["facts"] if kind == "fact" else ledger["grades"]
+                if mark.get("prior"):
+                    ledger["pending_resolve"].append(mark["prior"])
+                table[fact_id] = {"key": mark["key"], "finding_id": landed}
+                summary["adopted"].append(slot)
+            del ledger["inflight"][slot]
+            save()
+        for finding_id in list(ledger["pending_resolve"]):
             retire(finding_id)
             ledger["pending_resolve"].remove(finding_id)
             save()
@@ -216,9 +273,13 @@ def run(
             continue
         if dry_run:
             summary["stored"].append(fact["id"])
+            if prior:
+                summary["superseded"].append(fact["id"])
             stored[fact["id"]] = {"key": key, "finding_id": "(planned)"}     # so children plan too; never saved
             continue
         parents = [stored[s]["finding_id"] for s in fact["sources"] if s in stored]
+        ledger["inflight"][f"fact:{fact['id']}"] = {"key": key, "prior": prior["finding_id"] if prior else None}
+        save()                                                  # write-ahead: a store that dies midway is findable
         finding_id = store(
             investigation_id=INVESTIGATION_ID, finding_type="inferred", text=fact["description"],
             source=f"cairn:{project}/{fact['id']}", authored_by="cairn-writer",
@@ -229,6 +290,7 @@ def run(
                                 "source_fact_ids": fact["sources"], "idempotency_key": key, **info}},
         )
         stored[fact["id"]] = {"key": key, "finding_id": finding_id}
+        del ledger["inflight"][f"fact:{fact['id']}"]
         if prior:
             ledger["pending_resolve"].append(prior["finding_id"])
         save()                                                  # the new id is on disk before anything else runs
@@ -238,11 +300,21 @@ def run(
             save()
             summary["superseded"].append(fact["id"])
         summary["stored"].append(fact["id"])
+    for fact_id in sorted(set(summary["superseded"]) - set(checked)):    # the fact changed and nothing grades the new text
+        old = ledger["grades"].pop(fact_id, None)
+        if old and not dry_run:
+            ledger["pending_resolve"].append(old["finding_id"])
+            save()
+            retire(old["finding_id"])
+            ledger["pending_resolve"].remove(old["finding_id"])
+            save()
+            summary["grades_retired"].append(fact_id)
     for fact_id, grade in sorted(checked.items()):
         if fact_id not in stored:
             summary["grades_unstored"].append(fact_id)
             continue
-        gkey = fact_key(project, fact_id, stored[fact_id]["key"], f"{grade['tier']}:{grade['quality']!r}")
+        gkey = fact_key(project, fact_id, stored[fact_id]["key"],
+                        f"{grade['tier']}:{grade['quality']!r}:{','.join(grade['receipt_ids'] or [])}")
         prior_grade = ledger["grades"].get(fact_id)
         if prior_grade and prior_grade["key"] == gkey:
             continue
@@ -250,6 +322,8 @@ def run(
             summary["grades_stored"].append(fact_id)
             continue
         extra = {"receipt_ids": grade["receipt_ids"]} if grade["tier"] == "tool_verified" else {}
+        ledger["inflight"][f"grade:{fact_id}"] = {"key": gkey, "prior": prior_grade["finding_id"] if prior_grade else None}
+        save()
         grade_id = store(
             investigation_id=INVESTIGATION_ID, finding_type="observed",
             text=f"Grade of Cairn fact {project}/{fact_id}: {grade['quality']}",
@@ -259,6 +333,7 @@ def run(
             metadata={"cairn_grade": {"project_id": project, "fact_id": fact_id, "idempotency_key": gkey, **extra}},
         )
         ledger["grades"][fact_id] = {"key": gkey, "finding_id": grade_id}
+        del ledger["inflight"][f"grade:{fact_id}"]
         if prior_grade:
             ledger["pending_resolve"].append(prior_grade["finding_id"])
         save()
@@ -286,21 +361,34 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--grades", help='grades json: {"fact": {"tier": ..., "quality": 0..1, "receipt_ids": [...]}}')
     parser.add_argument("--run-info", help='json object added to every fact\'s metadata (worker image, models, ...)')
     parser.add_argument("--loci-url", help="Loci MCP URL to write to (a local server, e.g. http://127.0.0.1:8000/mcp)")
+    parser.add_argument("--allow-remote-loci", action="store_true", help="allow a non-local --loci-url")
     parser.add_argument("--dry-run", action="store_true", help="plan only; no Loci call, no ledger write")
     args = parser.parse_args(argv)
     if not args.dry_run and not args.loci_url:
         parser.error("give --loci-url to write, or --dry-run to plan")
-    grades = _load_json(args.grades, {}) if args.grades else {}
+    if args.grades:
+        with open(args.grades, encoding="utf-8-sig") as handle:     # a missing grades file is an error, not "no grades"
+            grades = json.load(handle)
+    else:
+        grades = {}
     run_info = json.loads(args.run_info) if args.run_info else None
+    if run_info is not None and not isinstance(run_info, dict):
+        parser.error("--run-info must be a JSON object")
+    start = find = receipt_ok = None
     if args.dry_run:
         store, resolve = (lambda **_: None), None
     else:
+        from urllib.parse import urlparse
+        host = urlparse(args.loci_url).hostname or ""
+        if host not in ("127.0.0.1", "localhost", "::1") and not args.allow_remote_loci:
+            parser.error(f"--loci-url host {host!r} is not local; pass --allow-remote-loci if that is intended")
         from loci_litellm.loci_mcp_transport import LociMcp
         client = LociMcp(args.loci_url)
-        client.start(INVESTIGATION_ID, "Cairn trial facts", "Facts from Cairn runs, stored model_asserted; grades are separate findings.")
-        store, resolve = client.store, client.resolve
+        store, resolve, find = client.store, client.resolve, (lambda key: client.find_by_key(INVESTIGATION_ID, key))
+        start = lambda: client.start(INVESTIGATION_ID, "Cairn trial facts",
+                                     "Facts from Cairn runs, stored model_asserted; grades are separate findings.")
     print(json.dumps(run(args.db, args.project, args.manifest, args.ledger, store, resolve=resolve, grades=grades,
-                         dry_run=args.dry_run, run_info=run_info), indent=1))
+                         dry_run=args.dry_run, run_info=run_info, find=find, start=start, receipt_ok=receipt_ok), indent=1))
     return 0
 
 
