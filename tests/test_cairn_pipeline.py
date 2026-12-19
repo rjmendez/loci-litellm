@@ -1,5 +1,5 @@
-"""The automatic Cairn pipeline: finished projects reach Loci and the router without a per-run opt-in, restricted
-ones never do, and one failure does not stop the others."""
+"""The automatic Cairn pipeline: finished projects the policy opts in reach Loci and the router, projects off the
+allowlist and restricted ones never do, and one failure does not stop the others."""
 from __future__ import annotations
 
 import json
@@ -54,8 +54,19 @@ def box(tmp_path):
     return tmp_path, work
 
 
+TEST_IDS = ["p1", "p2", "p3", "p4", "p5", "p6"]
+
+
+def allowed(policy=None):
+    """The test projects opted in; the allowlist itself is tested on its own below."""
+    policy = policy if policy is not None else pl.load_policy(None)
+    policy["allow_projects"] = list(TEST_IDS)
+    return policy
+
+
 def go(box, loci, policy=None, **kw):
     tmp, work = box
+    policy = allowed(policy)
     return pl.run_pipeline(str(work), str(tmp / "learn"), store=loci.store, resolve=loci.resolve, policy=policy, **kw)
 
 
@@ -226,7 +237,8 @@ def test_main_returns_one_on_errors_zero_when_clean_and_zero_when_locked(box, mo
 
     import loci_litellm.loci_mcp_transport as transport
     monkeypatch.setattr(transport, "LociMcp", Fake)
-    argv = ["--workdir", str(work), "--learn-dir", str(tmp / "learn")]
+    (tmp / "policy.json").write_text(json.dumps({"allow_projects": ["p1"]}))
+    argv = ["--workdir", str(work), "--learn-dir", str(tmp / "learn"), "--policy", str(tmp / "policy.json")]
     assert pl.main(argv) == 0 and len(loci.calls) == 1
     loci.fail_on = "cairn:"
     conn = sqlite3.connect(work / "cairn.sqlite")
@@ -257,7 +269,7 @@ def test_a_policy_change_reprocesses_finished_projects(box):
 
 
 def _graded_policy():
-    policy = pl.load_policy(None)
+    policy = allowed()
     policy["graders"] = [{"name": "key", "match": "shadow row", "argv": ["grade"]}]
     return policy
 
@@ -345,9 +357,11 @@ def test_a_store_that_landed_before_a_crash_is_adopted_through_the_pipeline_find
         landed[kw["metadata"]["cairn"]["idempotency_key"]] = original(**kw)
         raise RuntimeError("timeout after the write")
 
-    first = pl.run_pipeline(str(work), str(tmp / "learn"), store=lands_then_dies, resolve=loci.resolve)
+    first = pl.run_pipeline(str(work), str(tmp / "learn"), store=lands_then_dies, resolve=loci.resolve,
+                            policy=allowed())
     assert first["projects"]["p1"]["result"] == "error"
-    again = pl.run_pipeline(str(work), str(tmp / "learn"), store=loci.store, resolve=loci.resolve, find=landed.get)
+    again = pl.run_pipeline(str(work), str(tmp / "learn"), store=loci.store, resolve=loci.resolve, find=landed.get,
+                            policy=allowed())
     assert again["projects"]["p1"]["result"] == "written" and len(loci.calls) == 1
 
 
@@ -771,3 +785,61 @@ def test_one_corrupt_ledger_does_not_stop_the_other_projects(box):
     summary = go(box, loci)
     assert summary["projects"]["p2"]["result"] == "written" and len(summary["errors"]) == 1
     assert summary["errors"][0].startswith("p1: ledger check failed: ValueError")
+
+
+def test_with_no_allowlist_nothing_is_written_and_each_denial_is_recorded(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "audit loops", "completed", "find gaps", "gap A"),
+                                     ("p2", "other", "completed", "find more", "gap B")])
+    loci = Loci()
+    summary = pl.run_pipeline(str(work), str(tmp / "learn"), store=loci.store, resolve=loci.resolve)
+    assert loci.calls == []
+    assert summary["projects"] == {
+        "p1": {"result": "denied", "reason": "not on the opt-in allowlist (allow_projects)"},
+        "p2": {"result": "denied", "reason": "not on the opt-in allowlist (allow_projects)"}}
+    assert summary["errors"] == []
+
+
+def test_only_the_allowlisted_project_is_written(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "audit loops", "completed", "find gaps", "gap A"),
+                                     ("p2", "other", "completed", "find more", "gap B")])
+    loci = Loci()
+    policy = pl.load_policy(None)
+    policy["allow_projects"] = ["p2"]
+    summary = pl.run_pipeline(str(work), str(tmp / "learn"), store=loci.store, resolve=loci.resolve, policy=policy)
+    assert [c["source"] for c in loci.calls] == ["cairn:p2/f001"]
+    assert summary["projects"]["p1"] == {"result": "denied", "reason": "not on the opt-in allowlist (allow_projects)"}
+    assert summary["projects"]["p2"]["result"] == "written"
+
+
+def test_a_restricted_pattern_still_denies_an_allowlisted_project(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p4", "problem 4 review", "completed", "g", "x")])
+    loci = Loci()
+    summary = go(box, loci)
+    assert loci.calls == []
+    assert summary["projects"]["p4"]["reason"] == "matches restricted pattern " + repr(r"problem[\s_\-#]*(4|four)\b")
+
+
+def test_a_project_taken_off_the_allowlist_is_retracted(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "audit loops", "completed", "find gaps", "gap A")])
+    loci = Loci()
+    assert go(box, loci)["projects"]["p1"]["result"] == "written"
+    policy = pl.load_policy(None)
+    policy["allow_projects"] = ["p9"]
+    summary = pl.run_pipeline(str(work), str(tmp / "learn"), store=loci.store, resolve=loci.resolve, policy=policy)
+    entry = summary["projects"]["p1"]
+    assert entry["result"] == "denied" and entry["retracted"][0]["why"] == "restricted"
+    assert [r["finding_id"] for r in loci.resolved] == ["F1"]
+
+
+def test_an_allowlist_entry_must_be_an_exact_id(tmp_path):
+    f = tmp_path / "p.json"
+    for bad in (["proj_011 "], [""], "proj_011", [11]):
+        f.write_text(json.dumps({"allow_projects": bad}))
+        with pytest.raises(ValueError, match="allow_projects must be a list of exact Cairn project ids"):
+            pl.load_policy(str(f))
+    f.write_text(json.dumps({"allow_projects": ["proj_011", "proj_013"]}))
+    assert pl.load_policy(str(f))["allow_projects"] == ["proj_011", "proj_013"]

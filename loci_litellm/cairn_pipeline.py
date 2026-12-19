@@ -1,4 +1,5 @@
-"""Automatic Cairn -> Loci memory and router-label pipeline. One command, no per-run opt-in.
+"""Automatic Cairn -> Loci memory and router-label pipeline. One command; a project reaches Loci only when the policy
+opts it in by id (`allow_projects`, default empty: nothing is written).
 
     python -m loci_litellm.cairn_pipeline --workdir D:\\cairn-collected --learn-dir <router learn dir> \\
         --loci-url http://127.0.0.1:8000/mcp --policy pipeline_policy.json [--collect-cmd ...]
@@ -8,13 +9,14 @@ Each pass (run it from a scheduler):
      Cairn's database) and `<workdir>/sessions/<project>.txt` ('<claude-code-session-uuid> <intent-id>' lines);
   2. finds Cairn projects that have finished (status completed or stopped) and whose content changed since the
      last pass (a fingerprint over status, facts and the policy file);
-  3. applies the policy: a project whose title, origin or goal matches a restricted pattern is NEVER written, and
+  3. applies the policy: a project whose id is not in `allow_projects` is never written, and one whose title, origin or goal matches a restricted pattern is NEVER written, and
      the denial is recorded in the status file, not silent. Everything else is written (a fact that matches a
      secret pattern stops that project's write, see cairn_loci_writer);
   4. grades the facts with the policy's graders (deterministic commands). Facts with no grader stay ungraded;
   5. writes the facts to Loci (cairn_loci_writer: model_asserted facts, grades as separate findings, ledger);
   6. turns graded facts into router labels (cairn_labeller) when the session map exists.
-Retraction is automatic and guarded. A project that turns restricted after it was written has every finding
+Retraction is automatic and guarded. A project taken off the allowlist after it was written is retracted like one that
+turns restricted. A project that turns restricted after it was written has every finding
 (facts and grades, resolved `superseded`) and router label (a tombstone line in labels.jsonl) retracted in that pass.
 A fact deleted in Cairn is retracted only when the pass was healthy (the collector, if configured, succeeded; the
 database passes quick_check and holds projects; Loci answered), the project is present, finished and still has
@@ -30,7 +32,7 @@ Policy file (JSON, every key optional; `restricted_patterns` ADDS to these built
   {"restricted_patterns": ["43[,.]?711", "problem\\s*4\\b", "\\brestricted\\b", "\\[private\\]"],
    "graders": [{"name": "c-fields", "match": "regex over title+goal", "argv": ["python", "grade.py", "{db}", "{project}"],
                 "timeout": 120}],            # stdout: {"facts": {"f001": {"tier": "deterministic_derived", "quality": 1.0}}}
-   "label_unattested": true, "run_info": {"cairn_commit": "8e7e0ea"}}
+   "allow_projects": ["proj_011"], "label_unattested": true, "run_info": {"cairn_commit": "8e7e0ea"}}
 `label_unattested` is true because the session map is collected by the operator from the worker container, not
 claimed by a caller; the labels then carry `attested: false`.
 """
@@ -56,6 +58,7 @@ RETRACT_MASS_LOSS = 0.5          # more than this share of a project's stored fa
 DEFAULT_POLICY: dict = {
     "restricted_patterns": [r"43[\s,._]?711", r"problem[\s_\-#]*(4|four)\b", r"\brestricted\b", r"\[private\]"],
     "graders": [],
+    "allow_projects": [],        # opt-in: only these Cairn project ids are ever written
     "label_unattested": True,
     "run_info": {},
 }
@@ -91,6 +94,9 @@ def load_policy(path: Optional[str]) -> dict:
                 p for p in extra if p not in DEFAULT_POLICY["restricted_patterns"]]
         if not isinstance(policy["label_unattested"], bool):
             raise ValueError(f"policy {path}: label_unattested must be true or false")
+        allow = policy["allow_projects"]
+        if not isinstance(allow, list) or not all(isinstance(p, str) and p.strip() == p and p for p in allow):
+            raise ValueError(f"policy {path}: allow_projects must be a list of exact Cairn project ids")
         if not isinstance(policy["run_info"], dict) or not isinstance(policy["graders"], list):
             raise ValueError(f"policy {path}: run_info must be an object and graders a list")
     for pattern in policy["restricted_patterns"]:
@@ -102,11 +108,16 @@ def load_policy(path: Optional[str]) -> dict:
     return policy
 
 
-def restricted_reason(policy: dict, title: str, origin: str, goal: str, other: str = "") -> Optional[str]:
+def restricted_reason(policy: dict, title: str, origin: str, goal: str, other: str = "",
+                      project_id: Optional[str] = None) -> Optional[str]:
+    """Why a project must not be written, or None. A restricted pattern wins over the allowlist; `project_id` None
+    skips the allowlist (callers that only screen text)."""
     text = "\n".join([title or "", origin or "", goal or "", other or ""])
     for pattern in policy["restricted_patterns"]:
         if re.search(pattern, text, re.IGNORECASE):
             return f"matches restricted pattern {pattern!r}"
+    if project_id is not None and project_id not in policy.get("allow_projects", []):
+        return "not on the opt-in allowlist (allow_projects)"
     return None
 
 
@@ -403,7 +414,8 @@ def run_pipeline(
                         held = os.path.exists(ledger) and cairn_loci_writer._load_ledger(ledger)
                         # an open project's free-text facts are work in progress: only its title, origin and goal count
                         why = held and (held["facts"] or held["grades"] or held["pending_resolve"]) and restricted_reason(
-                            policy, project["title"], project["facts"].get("origin", ""), project["facts"].get("goal", ""))
+                            policy, project["title"], project["facts"].get("origin", ""), project["facts"].get("goal", ""),
+                            project_id=pid)
                         if why and healthy:
                             try:
                                 done = _retract_project(pid, ledger, resolve, labels_path,
@@ -446,7 +458,7 @@ def run_pipeline(
                 try:
                     others = "\n".join(d or "" for f, d in project["facts"].items() if f not in ("origin", "goal"))
                     reason = restricted_reason(policy, project["title"], project["facts"].get("origin", ""),
-                                               project["facts"].get("goal", ""), others)
+                                               project["facts"].get("goal", ""), others, project_id=pid)
                     if reason:
                         entry.update(result="denied", reason=reason)
                         ledger = os.path.join(workdir, "ledgers", f"{_safe(pid)}.json")
@@ -469,7 +481,8 @@ def run_pipeline(
                             db, pid, None, os.path.join(workdir, "ledgers", f"{_safe(pid)}.json"), store, resolve=resolve,
                             grades=graded, run_info=info, allow=True, find=find, receipt_ok=receipt_ok,
                             guard=lambda facts, p=project: restricted_reason(
-                                policy, p["title"], "", "", "\n".join(f["description"] for f in facts)))
+                                policy, p["title"], "", "", "\n".join(f["description"] for f in facts),
+                                project_id=p["id"]))
                         entry.update(result="written", facts_stored=len(wrote["stored"]),
                                      facts_existing=len(wrote["existing"]), grades_stored=len(wrote["grades_stored"]),
                                      ungraded=sorted(f for f in project["facts"] if f not in graded
