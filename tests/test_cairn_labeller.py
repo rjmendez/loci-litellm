@@ -17,9 +17,12 @@ UUID_REASON = "33333333-3333-3333-3333-333333333333"
 def make_db(path) -> str:
     conn = sqlite3.connect(path)
     conn.execute("create table intents (id text, project_id text, to_fact_id text)")
+    conn.execute("create table facts (id text, project_id text, description text)")
+    conn.executemany("insert into facts values (?,?,?)", [
+        ("f001", "proj_x", "a"), ("f002", "proj_x", "b"), ("f001", "proj_other", "a")])
     conn.executemany("insert into intents values (?,?,?)", [
         ("i001", "proj_x", "f001"), ("i002", "proj_x", "f002"), ("i003", "proj_x", None),
-        ("i001", "proj_other", "f001"),
+        ("i001", "proj_other", "f001"), ("i009", "proj_x", "f404"),
     ])
     conn.commit()
     conn.close()
@@ -181,3 +184,89 @@ def test_a_huge_integer_grade_is_a_value_error(tmp_path):
     path.write_text('{"project": "p", "facts": {"f1": ' + "9" * 400 + "}}", encoding="utf-8")
     with pytest.raises(ValueError, match="must be a number in \\[0, 1\\]"):
         cl.load_grades(str(path))
+
+
+def test_a_non_default_salt_joins_only_with_that_salt_and_the_summary_says_why_it_did_not(bundle):
+    tmp, db, sessions, grades = bundle
+    rows = [json.dumps({"kind": "decision", "decision_id": "a", "session_hash": session_hash(UUID_I001, "my-salt"),
+                        "task_class": "explore", "tier": "medium"}), outcome("a", "arm-a")]
+    plain = run(bundle, rows)
+    assert plain["calls_joined"] == 0 and "--salt" in plain["hint"]
+    salted = run(bundle, rows, salt="my-salt")
+    assert salted["calls_joined"] == 1 and salted["hint"] is None and salted["labels_new"] == 1
+
+
+def test_an_upper_case_session_id_still_joins(bundle):
+    tmp, db, sessions, grades = bundle
+    lower = "abcdefab-1111-4111-8111-abcdefabcdef"
+    (tmp / "sessions.txt").write_text(f"{lower.upper()} i001\n", encoding="utf-8")
+    summary = run(bundle, [decision("a", lower), outcome("a", "arm-a")])
+    assert summary["calls_joined"] == 1
+
+
+def test_a_session_with_two_different_intents_is_dropped_and_reported(bundle):
+    tmp, db, sessions, grades = bundle
+    (tmp / "sessions.txt").write_text(f"{UUID_I001} i001\n{UUID_I001} i002\n{UUID_I002} i002\n", encoding="utf-8")
+    summary = run(bundle, [decision("a", UUID_I001), outcome("a", "arm-a"), decision("b", UUID_I002), outcome("b", "arm-b")])
+    assert summary["sessions_ambiguous"] == [UUID_I001] and summary["calls_joined"] == 1
+    assert [(l["fact"], l["arm"]) for l in summary["labels"]] == [("f002", "arm-b")]
+
+
+def test_the_same_rows_file_twice_and_a_row_in_two_files_count_once(bundle):
+    tmp, db, sessions, grades = bundle
+    rows = write(tmp / "rows.jsonl", [decision("a", UUID_I001), outcome("a", "arm-a")])
+    summary = cl.run(db, sessions, grades, str(tmp), rows=[rows, rows, str(tmp / "rows.jsonl")],
+                     labels_path=str(tmp / "labels.jsonl"))
+    assert summary["calls_joined"] == 1 and summary["labels"][0]["calls"] == 1
+    rotated = write(tmp / "rows.jsonl.1", [decision("a", UUID_I001), outcome("a", "arm-a")])
+    summary = cl.run(db, sessions, grades, str(tmp), rows=[rotated, rows], labels_path=str(tmp / "l2.jsonl"))
+    assert summary["calls_joined"] == 1 and summary["outcomes_duplicate"] == 1
+
+
+def test_an_outcome_with_no_class_or_tier_is_not_a_label(bundle):
+    rows = [json.dumps({"kind": "outcome", "decision_id": "zz", "session_hash": session_hash(UUID_I001),
+                        "arm": "arm-a", "ok": True, "attested_client": True})]
+    summary = run(bundle, rows)
+    assert summary["labels_new"] == 0 and summary["calls_unclassified_skipped"] == 1
+
+
+def test_a_conclusion_that_names_no_real_fact_earns_nothing(bundle):
+    tmp, db, sessions, grades = bundle
+    (tmp / "sessions.txt").write_text(f"{UUID_I001} i009\n", encoding="utf-8")
+    (tmp / "grades.json").write_text(json.dumps({"project": "proj_x", "facts": {"f404": 1.0}}), encoding="utf-8")
+    summary = run(bundle, [decision("a", UUID_I001), outcome("a", "arm-a")])
+    assert summary["calls_joined"] == 0 and summary["graded_facts_not_in_cairn"] == ["f404"]
+    assert summary["sessions_intent_without_fact"] == ["i009"]
+
+
+def test_a_string_false_is_not_an_attested_client(bundle):
+    rows = [decision("a", UUID_I001), outcome("a", "arm-a", attested="false"),
+            decision("b", UUID_I002), outcome("b", "arm-b", attested="claude-code")]
+    summary = run(bundle, rows)
+    assert summary["calls_unattested_skipped"] == 1 and [l["arm"] for l in summary["labels"]] == ["arm-b"]
+
+
+def test_a_later_attested_run_cannot_upgrade_an_unattested_label_and_says_so(bundle):
+    tmp = bundle[0]
+    first = run(bundle, [decision("a", UUID_I001), outcome("a", "arm-a", attested=False)], include_unattested=True)
+    assert first["labels"][0]["attested"] is False
+    second = run(bundle, [decision("a", UUID_I001), outcome("a", "arm-a", attested=True)])
+    assert second["labels_new"] == 0 and second["labels_attestation_upgrade_needed"] == [
+        {"fact": "f001", "task_class": "explore", "tier": "medium", "arm": "arm-a"}]
+
+
+def test_the_cli_takes_the_routers_salt(bundle, capsys):
+    tmp, db, sessions, grades = bundle
+    rows = write(tmp / "rows.jsonl", [json.dumps({"kind": "decision", "decision_id": "a",
+                                                  "session_hash": session_hash(UUID_I001, "s2"), "task_class": "explore",
+                                                  "tier": "medium"}), outcome("a", "arm-a")])
+    assert cl.main(["--db", db, "--sessions", sessions, "--grades", grades, "--rows", rows,
+                    "--labels", str(tmp / "l.jsonl"), "--salt", "s2", "--dry-run"]) == 0
+    assert json.loads(capsys.readouterr().out)["calls_joined"] == 1
+
+
+def test_a_database_path_with_special_characters_is_read(tmp_path):
+    folder = tmp_path / "a#b%c"
+    folder.mkdir()
+    db = make_db(folder / "cairn.sqlite")
+    assert cl.intent_facts(db, "proj_x") == {"i001": "f001", "i002": "f002"}
