@@ -185,7 +185,8 @@ def retract(ledger_path: str, resolve: Callable[..., Any], *, project: str, reas
     for fact_id in wanted:
         ids = [e["finding_id"] for e in (ledger["facts"].pop(fact_id, None), ledger["grades"].pop(fact_id, None)) if e]
         ledger["pending_resolve"].extend(i for i in ids if i not in ledger["pending_resolve"])
-        retracted[fact_id] = {"at": now(), "reason": reason[:300], "findings": ids}
+        earlier = retracted.get(fact_id, {}).get("findings", [])
+        retracted[fact_id] = {"at": now(), "reason": reason[:300], "findings": earlier + [i for i in ids if i not in earlier]}
         findings.extend(ids)
     if wanted:
         _save_ledger(ledger_path, ledger)                       # the plan is on disk before the first resolve

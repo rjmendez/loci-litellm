@@ -180,7 +180,7 @@ def _reconcile_deleted(pid: str, project: dict, ledger: str, labels: str, resolv
             absent[fact] = {"first": now(), "passes": 1}
         else:
             seen["passes"] = seen.get("passes", 1) + 1
-            if seen["passes"] >= 2 and now() - seen["first"] >= RETRACT_DEBOUNCE_S:
+            if seen["passes"] >= 3 and now() - seen["first"] >= RETRACT_DEBOUNCE_S:
                 ready.append(fact)
     if ready:
         done = _retract_project(pid, ledger, resolve, labels, "fact deleted in Cairn (absent in two healthy passes)",
@@ -383,7 +383,12 @@ def run_pipeline(
                     os.listdir(os.path.join(workdir, "ledgers")) if os.path.isdir(os.path.join(workdir, "ledgers")) else []))
                     if p not in {_safe(q["id"]) for q in projects}):
                 summary.setdefault("projects_missing", []).append(gone_project)    # never retracted: a vanished read
-                if cairn_loci_writer._load_ledger(os.path.join(workdir, "ledgers", f"{gone_project}.json"))["facts"]:
+                try:
+                    has_facts = cairn_loci_writer._load_ledger(os.path.join(workdir, "ledgers", f"{gone_project}.json"))["facts"]
+                except Exception as exc:
+                    summary["errors"].append(f"{gone_project}: ledger unreadable: {type(exc).__name__}: {exc}"[:400])
+                    continue
+                if has_facts:
                     summary["errors"].append(f"{gone_project}: in the ledgers but not in the database; nothing retracted")
             for project in projects:
                 pid = project["id"]
@@ -394,10 +399,11 @@ def run_pipeline(
                         del st_open["absent"][fact]                # seen again, whatever the status: start over
                 if project["status"] not in FINISHED:
                     summary["unfinished"].append(pid)
-                    if os.path.exists(ledger) and cairn_loci_writer._load_ledger(ledger)["facts"]:
-                        others = "\n".join(d or "" for f, d in project["facts"].items() if f not in ("origin", "goal"))
-                        why = restricted_reason(policy, project["title"], project["facts"].get("origin", ""),
-                                                project["facts"].get("goal", ""), others)
+                    try:
+                        held = os.path.exists(ledger) and cairn_loci_writer._load_ledger(ledger)
+                        # an open project's free-text facts are work in progress: only its title, origin and goal count
+                        why = held and (held["facts"] or held["grades"] or held["pending_resolve"]) and restricted_reason(
+                            policy, project["title"], project["facts"].get("origin", ""), project["facts"].get("goal", ""))
                         if why and healthy:
                             try:
                                 done = _retract_project(pid, ledger, resolve, labels_path,
@@ -407,6 +413,11 @@ def run_pipeline(
                                 summary["errors"].append(f"{pid}: retraction failed: {type(exc).__name__}: {exc}"[:400])
                         elif why:
                             summary["errors"].append(f"{pid}: restricted while open; retraction waits: {bad}")
+                        elif held and held["pending_resolve"] and healthy:
+                            cairn_loci_writer.retract(ledger, resolve, project=pid, reason="finishing an earlier retraction",
+                                                      fact_ids=[], now=now)
+                    except Exception as exc:
+                        summary["errors"].append(f"{pid}: ledger check failed: {type(exc).__name__}: {exc}"[:400])
                     continue
                 fp = _fingerprint(project, policy_hash)
                 prior = state["projects"].get(pid) or {}

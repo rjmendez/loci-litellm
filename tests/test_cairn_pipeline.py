@@ -590,8 +590,9 @@ def test_a_failed_collection_never_counts_as_a_deletion_and_never_clears_the_wai
     clock = Clock(0.0)
     db, loci = _two_facts(box, clock)
     _drop(db, "f002")
-    clock.t = 100.0
-    go(box, loci, now=clock)
+    for t in (100.0, 1000.0):
+        clock.t = t
+        go(box, loci, now=clock)
     clock.t = 2000.0
     bad = go(box, loci, now=clock, run_cmd=_failed_collect, collect_cmd=["collect"])
     assert loci.resolved == [] and bad["retraction_allowed"] is False
@@ -676,7 +677,7 @@ def test_a_retraction_that_loci_refused_is_finished_on_a_later_healthy_pass(box)
     flaky.calls = loci.calls
     _drop(db, "f002")
     stored = _finding_of(loci, "cairn:p1/f002")
-    for t in (100.0, 2000.0):
+    for t in (100.0, 1000.0, 2000.0):
         clock.t = t
         summary = go(box, flaky, now=clock)
     assert summary["projects"]["p1"]["result"] == "error" and flaky.resolved == []
@@ -731,3 +732,42 @@ def test_loci_being_down_is_reported_as_that_not_as_missing_projects(box):
 
     summary = go(box, Loci(), start=down)
     assert summary["retraction_blocked_because"] == "Loci unreachable" and "projects_missing" not in summary
+
+
+def test_a_failed_retraction_of_a_restricted_open_project_is_finished_later(box):
+    tmp, work = box
+    db = work / "cairn.sqlite"
+    make_db(db, [("p1", "benchmark", "completed", "g", "ordinary")])
+    flaky = FlakyResolve()
+    flaky.down = False
+    go(box, flaky)
+    flaky.down = True
+    _sql(db, "update projects set status='active', title='[private] benchmark'")
+    first = go(box, flaky)
+    assert first["errors"] == ["p1: retraction failed: RuntimeError: loci timeout"] and _ledger(work)["pending_resolve"] == ["F1"]
+    flaky.down = False
+    go(box, flaky)
+    assert [r["finding_id"] for r in flaky.resolved] == ["F1"] and _ledger(work)["pending_resolve"] == []
+
+
+def test_an_open_projects_work_in_progress_text_alone_does_not_retract(box):
+    tmp, work = box
+    db = work / "cairn.sqlite"
+    make_db(db, [("p1", "benchmark", "completed", "g", "ordinary")])
+    loci = Loci()
+    go(box, loci)
+    _sql(db, "update projects set status='active'", "update facts set description='access is restricted by CORS' where id='f001'")
+    summary = go(box, loci)
+    assert loci.resolved == [] and summary["errors"] == []
+
+
+def test_one_corrupt_ledger_does_not_stop_the_other_projects(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "a", "completed", "g", "x"), ("p2", "b", "completed", "g", "y")])
+    go(box, Loci())
+    _sql(work / "cairn.sqlite", "update projects set status='active' where id='p1'", "update facts set description='z' where project_id='p2'")
+    (work / "ledgers" / "p1.json").write_text("{broken")
+    loci = Loci()
+    summary = go(box, loci)
+    assert summary["projects"]["p2"]["result"] == "written" and len(summary["errors"]) == 1
+    assert summary["errors"][0].startswith("p1: ledger check failed: ValueError")

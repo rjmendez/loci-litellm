@@ -752,3 +752,15 @@ def test_a_store_in_flight_is_adopted_when_the_found_finding_was_not_retracted(e
     open(env[3], "w", encoding="utf-8").write(json.dumps(ledger))
     summary = go(env, rec, find=lambda k: "FOUND")
     assert summary["adopted"] == ["fact:f1"] and _ledger(env[3])["facts"]["f1"]["finding_id"] == "FOUND"
+
+
+def test_a_fact_retracted_twice_remembers_both_findings(env):
+    rec = Recorder()
+    go(env, rec)
+    first = _ledger(env[3])["facts"]["f1"]["finding_id"]
+    w.retract(env[3], rec.resolve, project="p", reason="r1", fact_ids=["f1"])
+    go(env, rec)
+    second = _ledger(env[3])["facts"]["f1"]["finding_id"]
+    assert second != first
+    w.retract(env[3], rec.resolve, project="p", reason="r2", fact_ids=["f1"])
+    assert _ledger(env[3])["retracted"]["f1"]["findings"] == [first, second]
