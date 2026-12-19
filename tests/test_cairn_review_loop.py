@@ -271,6 +271,7 @@ def test_main_runs_plan_and_promotes_via_the_transport(tmp_path, monkeypatch):
             self.n = 0
 
         def start(self, inv, title, context=""):
+            assert isinstance(context, str)          # the live tool refuses an object here
             Client.calls.append(("start", inv))
 
         def store(self, **kw):
@@ -284,7 +285,9 @@ def test_main_runs_plan_and_promotes_via_the_transport(tmp_path, monkeypatch):
     import loci_litellm.loci_mcp_transport as tr
     monkeypatch.setattr(tr, "LociMcp", Client)
     plan_f = tmp_path / "plan.json"
-    plan_f.write_text(json.dumps(make_plan()))
+    plan = make_plan()
+    plan["calls"][0]["args"]["context"] = {"kind": "agent_run_quarantine", "run_id": "run"}
+    plan_f.write_text(json.dumps(plan))
     assert loop.main(["--plan", str(plan_f), "--ledger", str(tmp_path / "l.json"), "--trusted", TRUSTED]) == 0
     assert [c for c in Client.calls if c[0] == "store" and c[1] == TRUSTED] == [
         ("store", TRUSTED, "A is 1"), ("store", TRUSTED, "grade pass (claim run:0:abc0)")]
