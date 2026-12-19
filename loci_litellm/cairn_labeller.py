@@ -75,22 +75,33 @@ def load_grades(path: str) -> tuple:
     return check_grades(data.get("project"), data.get("facts"))
 
 
-def load_sessions(path: str, salt: str = DEFAULT_SALT) -> dict:
-    """{router session hash: intent id} from sessions.txt; a `reason` task has no intent and is skipped."""
-    out = {}
+def load_sessions(path: str, salt: str = DEFAULT_SALT, stats: Optional[dict] = None) -> dict:
+    """{router session hash: intent id} from sessions.txt; a `reason` task has no intent and is skipped.
+    A session id is matched in lower case (Claude Code sends lower case; the router hashes the string as sent). A
+    session that appears twice with different intents is ambiguous: it is dropped and reported."""
+    stats = stats if stats is not None else {}
+    stats["sessions_ambiguous"] = []
+    seen: dict = {}
     with open(path, encoding="utf-8-sig", errors="replace") as handle:
         for line in handle:
             parts = line.split()
             if len(parts) >= 2 and parts[1] != "reason":
-                out[session_hash(parts[0], salt)] = parts[1]
+                uuid = parts[0].lower()
+                if seen.setdefault(uuid, parts[1]) != parts[1]:
+                    stats["sessions_ambiguous"].append(uuid)
+    out = {session_hash(u, salt): i for u, i in seen.items() if u not in stats["sessions_ambiguous"]}
+    stats["sessions_loaded"] = len(out)
     return out
 
 
 def intent_facts(db_path: str, project: str) -> dict:
-    """{intent id: fact id it concluded}; open intents (no to_fact_id) are left out."""
+    """{intent id: fact id it concluded}; open intents (no to_fact_id) and conclusions naming no existing fact
+    are left out."""
     conn = sqlite3.connect("file:" + quote(os.path.abspath(db_path).replace("\\", "/")) + "?mode=ro", uri=True)
     try:
-        rows = conn.execute("select id, to_fact_id from intents where project_id=?", (project,)).fetchall()
+        rows = conn.execute(
+            "select i.id, i.to_fact_id from intents i join facts f on f.id = i.to_fact_id and f.project_id = i.project_id "
+            "where i.project_id=?", (project,)).fetchall()      # a conclusion that names no real fact earns no label
     finally:
         conn.close()
     return {iid: fid for iid, fid in rows if fid}
@@ -114,8 +125,15 @@ def _rows(paths: Iterable[str], stats: dict) -> Iterable[dict]:
                     yield row
 
 
+def _is_attested(value: object) -> bool:
+    """The router writes the client name (a string) or ''/False; the words false/0/no are not a client."""
+    if value is True:
+        return True
+    return isinstance(value, str) and value.strip().lower() not in ("", "false", "0", "no", "none", "null")
+
+
 def _existing(path: str) -> dict:
-    """{label_id: quality} of the labels already in the file; unreadable lines are skipped."""
+    """{label_id: (quality, attested)} of the labels already in the file; unreadable lines are skipped."""
     found: dict = {}
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
@@ -125,7 +143,7 @@ def _existing(path: str) -> dict:
                 except ValueError:
                     continue
                 if isinstance(item, dict) and item.get("label_id"):
-                    found[item["label_id"]] = item.get("quality")
+                    found[item["label_id"]] = (item.get("quality"), item.get("attested") is True)
     except FileNotFoundError:
         pass
     return found
@@ -155,33 +173,47 @@ def run(
 ) -> dict:
     """`grades` is an in-memory (project, {fact: quality}) that replaces the grades file."""
     project, grades = grades if grades is not None else load_grades(grades_path)
-    session_intent = load_sessions(sessions_path, salt)
+    sess_stats: dict = {}
+    session_intent = load_sessions(sessions_path, salt, sess_stats)
     produced = intent_facts(db_path, project)
     rows = rows or [os.path.join(learn_dir, ROWS_FILE + ".1"), os.path.join(learn_dir, ROWS_FILE)]
     labels_path = labels_path or os.path.join(learn_dir, LABELS_FILE)
     stats: dict = {"rows_read": 0, "rows_invalid": 0, "rows_files_missing": []}
     decisions: dict = {}
     outcomes: list = []
+    seen_outcomes: set = set()
+    stats["outcomes_duplicate"] = 0
     for row in _rows(rows, stats):
         stats["rows_read"] += 1
         if row.get("kind") == "decision" and row.get("decision_id"):
             decisions[row["decision_id"]] = row
         elif row.get("kind") == "outcome":
+            key = row.get("call_id") or row.get("decision_id") or json.dumps(row, sort_keys=True)
+            if key in seen_outcomes:                                      # a row in both .1 and the live file
+                stats["outcomes_duplicate"] += 1
+                continue
+            seen_outcomes.add(key)
             outcomes.append(row)
     summary: dict = {"dry_run": dry_run, "project": project, "graded_facts": len(grades),
                      "calls_joined": 0, "calls_unattested_skipped": 0, "calls_failed": 0,
                      "graded_facts_without_calls": [], "graded_facts_not_in_cairn": sorted(
                          f for f in grades if f not in set(produced.values())),
-                     "labels_regrade_ignored": [], "labels_new": 0, "labels_existing": 0, "labels": [], **stats}
+                     "labels_regrade_ignored": [], "labels_attestation_upgrade_needed": [], "calls_unclassified_skipped": 0,
+                     "sessions_loaded": sess_stats["sessions_loaded"], "sessions_ambiguous": sess_stats["sessions_ambiguous"],
+                     "sessions_intent_without_fact": sorted({i for i in session_intent.values() if i not in produced}),
+                     "sessions_without_calls": 0, "hint": None, "labels_new": 0, "labels_existing": 0, "labels": [], **stats}
     usage: dict = {}   # (fact, task_class, tier, arm) -> [calls, attested]
+    matched_sessions: set = set()
     for row in outcomes:
         decision = decisions.get(row.get("decision_id")) or {}
         shash = row.get("session_hash") or decision.get("session_hash") or ""
         intent = session_intent.get(shash)
+        if intent:
+            matched_sessions.add(shash)
         fact = produced.get(intent) if intent else None
         if fact is None or fact not in grades:
             continue
-        attested = bool(row.get("attested_client"))
+        attested = _is_attested(row.get("attested_client"))
         if not attested and not include_unattested:
             summary["calls_unattested_skipped"] += 1
             continue
@@ -191,8 +223,12 @@ def run(
         arm = row.get("arm")
         if not isinstance(arm, str) or not arm:
             continue
-        task_class = str(row.get("task_class") or decision.get("task_class") or "unclassified")
-        tier = str(row.get("tier") or decision.get("tier") or "-")
+        task_class = row.get("task_class") or decision.get("task_class")
+        tier = row.get("tier") or decision.get("tier")
+        if not task_class or not tier:                                    # no cell to route by: not a label
+            summary["calls_unclassified_skipped"] += 1
+            continue
+        task_class, tier = str(task_class), str(tier)
         entry = usage.setdefault((fact, task_class, tier, arm), [0, True])
         entry[0] += 1
         entry[1] = entry[1] and attested
@@ -202,14 +238,18 @@ def run(
         lid = label_id(project, fact, task_class, tier, arm)
         if lid in existing:
             summary["labels_existing"] += 1
-            if existing[lid] != grades[fact]:
+            written, was_attested = existing[lid]
+            if attested and not was_attested:
+                summary["labels_attestation_upgrade_needed"].append(
+                    {"fact": fact, "task_class": task_class, "tier": tier, "arm": arm})
+            if written != grades[fact]:
                 # labels.jsonl is append-only and the router applies every label once: a changed grade is
                 # reported, not silently dropped. Re-grading means a new project id in the grades file.
                 summary["labels_regrade_ignored"].append(
                     {"fact": fact, "task_class": task_class, "tier": tier, "arm": arm,
-                     "written": existing[lid], "grade_now": grades[fact]})
+                     "written": written, "grade_now": grades[fact]})
             continue
-        existing[lid] = grades[fact]
+        existing[lid] = (grades[fact], attested)
         summary["labels"].append({
             "label_id": lid, "kind": "cairn_label", "project": project, "fact": fact,
             "task_class": task_class, "tier": tier, "arm": arm, "quality": grades[fact],
@@ -218,6 +258,10 @@ def run(
     labelled = {item["fact"] for item in summary["labels"]} | {fact for (fact, *_rest) in usage}
     summary["graded_facts_without_calls"] = sorted(f for f in grades if f not in labelled)
     summary["labels_new"] = len(summary["labels"])
+    summary["sessions_without_calls"] = len(set(session_intent) - matched_sessions)
+    if outcomes and session_intent and not matched_sessions:
+        summary["hint"] = ("no session in sessions.txt matched any outcome row; if the router runs with a non-default "
+                           "salt, pass --salt")
     if not dry_run:
         now = time.time()
         if summary["labels"]:
@@ -236,12 +280,14 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--rows", action="append", default=None, help="shadow rows file (repeatable)")
     parser.add_argument("--labels", default=None, help="labels file (default <learn-dir>/labels.jsonl)")
     parser.add_argument("--include-unattested", action="store_true", help="also label rows of unverified clients")
+    parser.add_argument("--salt", default=DEFAULT_SALT, help="the router's session-hash salt (default the router's default)")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     if not args.learn_dir and not (args.rows and args.labels):
         parser.error("--learn-dir (or LOCI_ROUTER_LEARN_DIR), or both --rows and --labels, is required")
     summary = run(args.db, args.sessions, args.grades, args.learn_dir, dry_run=args.dry_run,
-                  include_unattested=args.include_unattested, rows=args.rows, labels_path=args.labels)
+                  include_unattested=args.include_unattested, rows=args.rows, labels_path=args.labels,
+                  salt=args.salt)
     print(json.dumps({k: v for k, v in summary.items() if k != "labels"} | {"labels": summary["labels"]}, indent=1))
     return 0
 

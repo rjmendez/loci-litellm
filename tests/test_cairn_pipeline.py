@@ -321,3 +321,19 @@ def test_a_lock_is_only_removed_by_its_owner(box):
     with pl._Lock(str(work / "pipeline.lock"), time.time):
         (work / "pipeline.lock").write_text("not-my-pid")
     assert (work / "pipeline.lock").read_text() == "not-my-pid"
+
+
+def test_a_store_that_landed_before_a_crash_is_adopted_through_the_pipeline_find(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "audit loops", "completed", "find gaps", "gap A")])
+    loci, landed = Loci(), {}
+    original = loci.store
+
+    def lands_then_dies(**kw):
+        landed[kw["metadata"]["cairn"]["idempotency_key"]] = original(**kw)
+        raise RuntimeError("timeout after the write")
+
+    first = pl.run_pipeline(str(work), str(tmp / "learn"), store=lands_then_dies, resolve=loci.resolve)
+    assert first["projects"]["p1"]["result"] == "error"
+    again = pl.run_pipeline(str(work), str(tmp / "learn"), store=loci.store, resolve=loci.resolve, find=landed.get)
+    assert again["projects"]["p1"]["result"] == "written" and len(loci.calls) == 1

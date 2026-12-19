@@ -222,7 +222,7 @@ def run_pipeline(
     workdir: str, learn_dir: str, *, store: Callable[..., Any], resolve: Callable[..., Any],
     policy: Optional[dict] = None, run_cmd: Callable[..., Any] = subprocess.run,
     collect_cmd: Optional[list] = None, now: Callable[[], float] = time.time, db_path: Optional[str] = None,
-    start: Optional[Callable[[], Any]] = None,
+    start: Optional[Callable[[], Any]] = None, find: Optional[Callable[[str], Any]] = None,
 ) -> dict:
     """One pass. `store`/`resolve` are the Loci writers (see loci_mcp_transport); `start()` makes sure the
     investigation exists. Returns the summary, which is also saved as `pipeline_status.json`."""
@@ -283,7 +283,7 @@ def run_pipeline(
                         info = {**policy["run_info"], "cairn_project_title": project["title"]}
                         wrote = cairn_loci_writer.run(
                             db, pid, None, os.path.join(workdir, "ledgers", f"{_safe(pid)}.json"), store, resolve=resolve,
-                            grades=graded, run_info=info, allow=True)
+                            grades=graded, run_info=info, allow=True, find=find)
                         entry.update(result="written", facts_stored=len(wrote["stored"]),
                                      facts_existing=len(wrote["existing"]), grades_stored=len(wrote["grades_stored"]),
                                      ungraded=sorted(f for f in project["facts"] if f not in graded
@@ -330,6 +330,7 @@ def main(argv: Optional[list] = None) -> int:
         summary = run_pipeline(
             args.workdir, args.learn_dir, store=client.store, resolve=client.resolve, policy=load_policy(args.policy),
             collect_cmd=args.collect_cmd or None,
+            find=lambda key: client.find_by_key(INVESTIGATION_ID, key),
             start=lambda: client.start(INVESTIGATION_ID, "Cairn trial facts",
                                        "Facts from Cairn runs, stored model_asserted; grades are separate findings."))
     except Locked as exc:
