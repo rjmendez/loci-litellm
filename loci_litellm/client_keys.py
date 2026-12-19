@@ -1,4 +1,4 @@
-"""Per-client identity for the Governor, from a header secret. No LiteLLM database and no virtual keys.
+"""Per-client identity for the Governor, from a header secret. Needs no LiteLLM database or virtual keys.
 
 A caller names itself with `x-loci-client` and proves it with `x-loci-client-secret`. The owner envelope holds only
 the sha256 of each client's secret (`[clients.<name>] secret_sha256`), compared in constant time. A name that is
@@ -7,10 +7,11 @@ not in the envelope, a missing secret or a wrong secret all give the same result
 header at all is the anonymous bucket without the flag. Privileges (`interactive`, `rw`, a per-client cap) come
 only from the envelope entry of a client that proved itself; nothing a request says about itself grants any.
 
-Why not LiteLLM virtual keys: in the proxy tree this was written against, a request carrying a non-master key
-reaches `ProxyException("No connected db.", type=no_db_connection)` when no database is configured
-(litellm/proxy/auth/user_api_key_auth.py), and the key-management endpoints raise "DB not connected". Virtual keys
-therefore need a database; per-client caps live in the Governor instead.
+Why this does not rely on LiteLLM virtual keys: a request carrying a non-master key reaches
+`ProxyException("No connected db.", type=no_db_connection)` when no database is configured
+(litellm/proxy/auth/user_api_key_auth.py), and the key-management endpoints raise "DB not connected". Per-client caps
+therefore live in the Governor and work with or without a database. A deployment can add one for proxy-enforced
+per-key budgets as well (README "Virtual keys (database)", deploy/postgres_windows.ps1).
 """
 from __future__ import annotations
 
