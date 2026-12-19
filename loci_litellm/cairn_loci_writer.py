@@ -181,7 +181,7 @@ def _check_grade(fact: str, grade: Any) -> dict:
         raise ValueError(f"grade quality for {fact!r} must be a number in [0, 1], got {str(quality)[:40]!r}")
     receipts = grade.get("receipt_ids")
     if tier == "tool_verified" and not (isinstance(receipts, list) and receipts
-                                        and all(isinstance(r, str) and r for r in receipts)):
+                                        and all(isinstance(r, str) and r and r == r.strip() for r in receipts)):
         raise ValueError(f"a tool_verified grade for {fact!r} needs receipt_ids (a list of audit receipt ids)")
     return {"tier": tier, "quality": float(quality), "receipt_ids": receipts if tier == "tool_verified" else None}
 

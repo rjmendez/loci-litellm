@@ -640,3 +640,12 @@ def test_the_cli_verifies_tool_verified_receipts_through_the_loci_client(env, mo
     (tmp / "g.json").write_text(json.dumps({"f1": {"tier": "tool_verified", "quality": 1.0, "receipt_ids": ["good"]}}))
     assert w.main(base + ["--grades", str(tmp / "g.json")]) == 0
     assert json.loads(capsys.readouterr().out)["grades_stored"] == ["f1"]
+
+
+@pytest.mark.parametrize("receipts", [[" r1"], ["r1 "], ["   "]])
+def test_a_receipt_id_with_surrounding_spaces_is_refused_before_any_write(env, receipts):
+    rec = Recorder()
+    with pytest.raises(ValueError, match="needs receipt_ids"):
+        go(env, rec, grades={"f1": {"tier": "tool_verified", "quality": 1.0, "receipt_ids": receipts}},
+           receipt_ok=lambda r: True)
+    assert rec.calls == []

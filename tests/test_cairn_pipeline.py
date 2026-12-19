@@ -330,7 +330,7 @@ def test_a_tool_verified_grade_with_no_verifier_configured_is_refused_not_truste
     claim = _grader_says({"f001": {"tier": "tool_verified", "quality": 1.0, "receipt_ids": ["invented"]}})
     entry = go(box, Loci(), policy=_graded_policy(), run_cmd=claim)["projects"]["p1"]
     assert entry["result"] == "written" and entry["ungraded"] == ["f001"] and entry["grades_stored"] == 0
-    assert entry["grader_warnings"] == ["grader key: tool_verified for f001 needs receipt_ids and a verifier"]
+    assert entry["grader_warnings"] == ["grader key: tool_verified for f001 needs receipt_ids (non-empty, no surrounding spaces) and a verifier"]
 
 
 def test_a_store_that_landed_before_a_crash_is_adopted_through_the_pipeline_find(box):
@@ -447,3 +447,14 @@ def test_a_receipt_check_that_fails_is_retried_next_pass(box):
     assert first["ungraded"] == ["f001"] and "cannot verify receipts" in first["grader_warnings"][0]
     second = go(box, Loci(), policy=_graded_policy(), run_cmd=_tv(["r1"]), receipt_ok=lambda r: True)["projects"]["p1"]
     assert second["grades_stored"] == 1                                  # it was not marked finished
+
+
+def test_a_receipt_id_with_surrounding_spaces_is_a_permanent_warning_not_a_retry_loop(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "shadow row fields", "completed", "g", "ans")])
+    asked = []
+    entry = go(box, Loci(), policy=_graded_policy(), run_cmd=_tv([" rcpt-1"]),
+               receipt_ok=lambda r: asked.append(r) or True)["projects"]["p1"]
+    assert asked == [] and entry["ungraded"] == ["f001"] and "no surrounding spaces" in entry["grader_warnings"][0]
+    assert go(box, Loci(), policy=_graded_policy(), run_cmd=_tv([" rcpt-1"]),
+              receipt_ok=lambda r: True)["projects"]["p1"] == {"result": "unchanged", "was": "written"}

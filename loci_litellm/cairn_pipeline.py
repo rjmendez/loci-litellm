@@ -157,8 +157,8 @@ def _grades_for(project: dict, policy: dict, db_path: str, run_cmd: Callable[...
                 if grade["tier"] == "tool_verified":
                     receipts = grade.get("receipt_ids")
                     if receipt_ok is None or not (isinstance(receipts, list) and receipts
-                                                  and all(isinstance(r, str) and r for r in receipts)):
-                        warnings.append(f"grader {grader['name']}: tool_verified for {fact} needs receipt_ids and a verifier")
+                                                  and all(isinstance(r, str) and r and r == r.strip() for r in receipts)):
+                        warnings.append(f"grader {grader['name']}: tool_verified for {fact} needs receipt_ids (non-empty, no surrounding spaces) and a verifier")
                         continue
                     try:
                         unknown = [r for r in receipts if not receipt_ok(r)]
