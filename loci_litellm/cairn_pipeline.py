@@ -9,7 +9,8 @@ Each pass (run it from a scheduler):
      Cairn's database) and `<workdir>/sessions/<project>.txt` ('<claude-code-session-uuid> <intent-id>' lines);
   2. finds Cairn projects that have finished (status completed or stopped) and whose content changed since the
      last pass (a fingerprint over status, facts and the policy file);
-  3. applies the policy: a project whose id is not in `allow_projects` is never written, and one whose title, origin or goal matches a restricted pattern is NEVER written, and
+  3. applies the policy: a project is written only when its id is in `allow_projects` (opt-in) and its title,
+     origin and goal match no restricted pattern; otherwise it is NEVER written, and
      the denial is recorded in the status file, not silent. Everything else is written (a fact that matches a
      secret pattern stops that project's write, see cairn_loci_writer);
   4. grades the facts with the policy's graders (deterministic commands). Facts with no grader stay ungraded;

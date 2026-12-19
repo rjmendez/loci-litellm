@@ -843,3 +843,47 @@ def test_an_allowlist_entry_must_be_an_exact_id(tmp_path):
             pl.load_policy(str(f))
     f.write_text(json.dumps({"allow_projects": ["proj_011", "proj_013"]}))
     assert pl.load_policy(str(f))["allow_projects"] == ["proj_011", "proj_013"]
+
+
+def test_an_open_project_taken_off_the_allowlist_is_retracted(box):
+    tmp, work = box
+    db = work / "cairn.sqlite"
+    make_db(db, [("p1", "benchmark", "completed", "g", "ordinary")])
+    loci = Loci()
+    assert go(box, loci)["projects"]["p1"]["result"] == "written"
+    _sql(db, "update projects set status='active'")
+    policy = pl.load_policy(None)
+    policy["allow_projects"] = ["p9"]
+    summary = pl.run_pipeline(str(work), str(tmp / "learn"), store=loci.store, resolve=loci.resolve, policy=policy)
+    assert summary["unfinished"] == ["p1"] and summary["errors"] == []
+    assert [r["finding_id"] for r in loci.resolved] == ["F1"]
+    assert summary["projects"]["p1"]["retracted"] == [{"why": "restricted", "facts": ["f001"], "findings": 1, "labels": 0}]
+
+
+def test_an_open_allowlisted_project_keeps_its_findings(box):  # positive twin
+    tmp, work = box
+    db = work / "cairn.sqlite"
+    make_db(db, [("p1", "benchmark", "completed", "g", "ordinary")])
+    loci = Loci()
+    go(box, loci)
+    _sql(db, "update projects set status='active'")
+    summary = go(box, loci)
+    assert summary["unfinished"] == ["p1"] and loci.resolved == []
+
+
+def test_a_project_dropped_from_the_allowlist_between_the_check_and_the_write_is_refused(box, monkeypatch):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "audit", "completed", "g", "ordinary")])
+    loci = Loci()
+    policy = allowed()
+    real = pl.cairn_loci_writer.load_facts
+
+    def dropped(db, project):
+        policy["allow_projects"] = []      # the allowlist changes after the first check passed
+        return real(db, project)
+
+    monkeypatch.setattr(pl.cairn_loci_writer, "load_facts", dropped)
+    entry = pl.run_pipeline(str(work), str(tmp / "learn"), store=loci.store, resolve=loci.resolve,
+                            policy=policy)["projects"]["p1"]
+    assert loci.calls == []
+    assert (entry["result"], entry["error"]) == ("error", "RestrictedRun: p1 is restricted (not on the opt-in allowlist (allow_projects)); nothing written")
