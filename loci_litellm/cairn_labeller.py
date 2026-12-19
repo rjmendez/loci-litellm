@@ -48,15 +48,10 @@ def label_id(project: str, fact: str, task_class: str, tier: str, arm: str) -> s
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
 
 
-def load_grades(path: str) -> tuple:
-    """(project, {fact_id: quality}). A grade outside [0, 1], or not a number, is an error: a label must not
-    be guessed."""
-    with open(path, encoding="utf-8-sig") as handle:      # utf-8-sig: PowerShell writes a BOM
-        data = json.load(handle)
-    project = data.get("project") if isinstance(data, dict) else None
-    facts = data.get("facts") if isinstance(data, dict) else None
+def check_grades(project: str, facts: dict) -> tuple:
+    """(project, {fact_id: quality}) from an in-memory grades object; same rules as load_grades."""
     if not isinstance(project, str) or not project or not isinstance(facts, dict):
-        raise ValueError("grades file needs a 'project' string and a 'facts' object")
+        raise ValueError("grades need a 'project' string and a 'facts' object")
     grades = {}
     for fact, quality in facts.items():
         try:
@@ -70,21 +65,38 @@ def load_grades(path: str) -> tuple:
     return project, grades
 
 
+def load_grades(path: str) -> tuple:
+    """(project, {fact_id: quality}). A grade outside [0, 1], or not a number, is an error: a label must not
+    be guessed."""
+    with open(path, encoding="utf-8-sig") as handle:      # utf-8-sig: PowerShell writes a BOM
+        data = json.load(handle)
+    if not isinstance(data, dict):
+        raise ValueError("grades file needs a 'project' string and a 'facts' object")
+    return check_grades(data.get("project"), data.get("facts"))
+
+
 def load_sessions(path: str, salt: str = DEFAULT_SALT, stats: Optional[dict] = None) -> dict:
     """{router session hash: intent id} from sessions.txt; a `reason` task has no intent and is skipped.
-    A session id is matched in lower case (Claude Code sends lower case; the router hashes the string as sent). A
-    session that appears twice with different intents is ambiguous: it is dropped and reported."""
+    Each id is hashed as written and in lower case (the router hashes the string the client sent). A session that
+    appears twice with different intents (compared case-insensitively) is ambiguous: dropped and reported."""
     stats = stats if stats is not None else {}
     stats["sessions_ambiguous"] = []
     seen: dict = {}
+    raw: dict = {}
     with open(path, encoding="utf-8-sig", errors="replace") as handle:
         for line in handle:
             parts = line.split()
             if len(parts) >= 2 and parts[1] != "reason":
                 uuid = parts[0].lower()
+                raw.setdefault(uuid, set()).add(parts[0])
                 if seen.setdefault(uuid, parts[1]) != parts[1]:
                     stats["sessions_ambiguous"].append(uuid)
-    out = {session_hash(u, salt): i for u, i in seen.items() if u not in stats["sessions_ambiguous"]}
+    out = {}
+    for uuid, intent in seen.items():
+        if uuid in stats["sessions_ambiguous"]:
+            continue
+        for spelling in raw[uuid] | {uuid}:               # the router hashes the id as the client sent it
+            out[session_hash(spelling, salt)] = intent
     stats["sessions_loaded"] = len(out)
     return out
 
@@ -164,9 +176,10 @@ def _end_the_partial_line(path: str) -> None:
 def run(
     db_path: str, sessions_path: str, grades_path: str, learn_dir: str, *, dry_run: bool = False,
     include_unattested: bool = False, rows: Optional[list] = None, labels_path: Optional[str] = None,
-    salt: str = DEFAULT_SALT,
+    salt: str = DEFAULT_SALT, grades: Optional[tuple] = None,
 ) -> dict:
-    project, grades = load_grades(grades_path)
+    """`grades` is an in-memory (project, {fact: quality}) that replaces the grades file."""
+    project, grades = grades if grades is not None else load_grades(grades_path)
     sess_stats: dict = {}
     session_intent = load_sessions(sessions_path, salt, sess_stats)
     produced = intent_facts(db_path, project)
@@ -182,7 +195,8 @@ def run(
         if row.get("kind") == "decision" and row.get("decision_id"):
             decisions[row["decision_id"]] = row
         elif row.get("kind") == "outcome":
-            key = row.get("call_id") or row.get("decision_id") or json.dumps(row, sort_keys=True)
+            key = (row.get("decision_id"), row.get("call_id"), row.get("ts")) \
+                if (row.get("decision_id") or row.get("call_id")) else json.dumps(row, sort_keys=True)
             if key in seen_outcomes:                                      # a row in both .1 and the live file
                 stats["outcomes_duplicate"] += 1
                 continue
