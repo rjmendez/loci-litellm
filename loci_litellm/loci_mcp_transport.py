@@ -141,6 +141,15 @@ class LociMcp:
             raise LociError(f"investigation_store did not confirm the write: {json.dumps(data)[:200]}")
         return str(data["finding_id"])
 
+    def receipt_evidence(self, investigation_id: str, receipt_id: str) -> bool:
+        """True when Loci's audit log recorded `receipt_id` and a tool_verified finding may cite it
+        (audit_receipt_lookup). A Loci without that tool, or any failure, raises: a receipt is never assumed good."""
+        data = self.call("audit_receipt_lookup", receipt_ids=json.dumps([receipt_id]), investigation_id=investigation_id)
+        entry = (data.get("receipts") or {}).get(receipt_id)
+        if not isinstance(entry, dict):
+            raise LociError(f"audit_receipt_lookup gave no answer for {receipt_id}: {json.dumps(data)[:200]}")
+        return entry.get("evidence") is True
+
     def find_by_key(self, investigation_id: str, key: str) -> Optional[str]:
         """The id of the finding whose metadata idempotency_key is `key`, else None (looks at the last 5000)."""
         data = self.call("investigation_load", investigation_id=investigation_id, last_n_findings=5000)

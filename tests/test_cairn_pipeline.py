@@ -324,12 +324,13 @@ def test_a_permanently_bad_grade_is_not_retried_forever_but_a_failed_grader_is(b
     assert go(box, Loci(), policy=_graded_policy(), run_cmd=bad)["projects"]["p1"] == {"result": "unchanged", "was": "written"}
 
 
-def test_a_tool_verified_grade_from_a_grader_is_not_accepted(box):
+def test_a_tool_verified_grade_with_no_verifier_configured_is_refused_not_trusted(box):
     tmp, work = box
     make_db(work / "cairn.sqlite", [("p1", "shadow row fields", "completed", "g", "ans")])
     claim = _grader_says({"f001": {"tier": "tool_verified", "quality": 1.0, "receipt_ids": ["invented"]}})
     entry = go(box, Loci(), policy=_graded_policy(), run_cmd=claim)["projects"]["p1"]
     assert entry["result"] == "written" and entry["ungraded"] == ["f001"] and entry["grades_stored"] == 0
+    assert entry["grader_warnings"] == ["grader key: tool_verified for f001 needs receipt_ids and a verifier"]
 
 
 def test_a_store_that_landed_before_a_crash_is_adopted_through_the_pipeline_find(box):
@@ -401,3 +402,48 @@ def test_a_corrupt_state_file_writes_an_error_status_instead_of_leaving_a_clean_
         go(box, Loci())
     status = json.loads((work / "pipeline_status.json").read_text())
     assert status["errors"] and "cannot read state" in status["errors"][0]
+
+
+def _tv(receipts):
+    return _grader_says({"f001": {"tier": "tool_verified", "quality": 1.0, "receipt_ids": receipts}})
+
+
+def test_a_tool_verified_grade_is_stored_when_loci_accepts_every_receipt(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "shadow row fields", "completed", "g", "ans")])
+    asked, loci = [], Loci()
+
+    def ok(receipt):
+        asked.append(receipt)
+        return True
+
+    entry = go(box, loci, policy=_graded_policy(), run_cmd=_tv(["r1", "r2"]), receipt_ok=ok)["projects"]["p1"]
+    assert entry["grades_stored"] == 1 and entry["ungraded"] == [] and sorted(set(asked)) == ["r1", "r2"]
+    grade = [c for c in loci.calls if c["source"].startswith("cairn-grade:")][0]
+    assert grade["evidence_provenance_tier"] == "tool_verified" and grade["metadata"]["receipt_ids"] == ["r1", "r2"]
+
+
+def test_a_tool_verified_grade_with_a_rejected_or_missing_receipt_is_left_ungraded_and_reported(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "shadow row fields", "completed", "g", "ans")])
+    entry = go(box, Loci(), policy=_graded_policy(), run_cmd=_tv(["r1", "bad"]),
+               receipt_ok=lambda r: r != "bad")["projects"]["p1"]
+    assert entry["ungraded"] == ["f001"] and entry["grades_stored"] == 0
+    assert entry["grader_warnings"] == ["grader key: f001 cites receipts Loci does not accept: ['bad']"]
+    assert entry["result"] == "written"                                  # a rejected receipt is not retried
+    (work / "pipeline_state.json").unlink()
+    entry = go(box, Loci(), policy=_graded_policy(), run_cmd=_tv([]), receipt_ok=lambda r: True)["projects"]["p1"]
+    assert entry["ungraded"] == ["f001"] and "needs receipt_ids" in entry["grader_warnings"][0]
+
+
+def test_a_receipt_check_that_fails_is_retried_next_pass(box):
+    tmp, work = box
+    make_db(work / "cairn.sqlite", [("p1", "shadow row fields", "completed", "g", "ans")])
+
+    def down(receipt):
+        raise ConnectionError("loci down")
+
+    first = go(box, Loci(), policy=_graded_policy(), run_cmd=_tv(["r1"]), receipt_ok=down)["projects"]["p1"]
+    assert first["ungraded"] == ["f001"] and "cannot verify receipts" in first["grader_warnings"][0]
+    second = go(box, Loci(), policy=_graded_policy(), run_cmd=_tv(["r1"]), receipt_ok=lambda r: True)["projects"]["p1"]
+    assert second["grades_stored"] == 1                                  # it was not marked finished

@@ -129,7 +129,8 @@ def _run_grader(grader: dict, db_path: str, project: str, run_cmd: Callable[...,
     return facts
 
 
-def _grades_for(project: dict, policy: dict, db_path: str, run_cmd: Callable[..., Any]) -> tuple:
+def _grades_for(project: dict, policy: dict, db_path: str, run_cmd: Callable[..., Any],
+                receipt_ok: Optional[Callable[[str], bool]] = None) -> tuple:
     """({fact: {tier, quality}}, [warnings], retry); a failing grader leaves the facts ungraded and says so. `retry`
     is true only when a grader itself failed (it may work next time); a bad answer is deterministic and is not retried."""
     goal = project["facts"].get("goal") or ""
@@ -148,11 +149,26 @@ def _grades_for(project: dict, policy: dict, db_path: str, run_cmd: Callable[...
             continue
         for fact, grade in result.items():
             if fact in project["facts"] and fact not in ("origin", "goal") and isinstance(grade, dict) \
-                    and grade.get("tier") == "deterministic_derived":       # no receipt verifier exists: nothing else
+                    and grade.get("tier") in ("deterministic_derived", "tool_verified"):
                 q = grade.get("quality")
                 if isinstance(q, bool) or not isinstance(q, (int, float)) or not 0.0 <= q <= 1.0:
                     warnings.append(f"grader {grader['name']}: bad quality for {fact}")
                     continue
+                if grade["tier"] == "tool_verified":
+                    receipts = grade.get("receipt_ids")
+                    if receipt_ok is None or not (isinstance(receipts, list) and receipts
+                                                  and all(isinstance(r, str) and r for r in receipts)):
+                        warnings.append(f"grader {grader['name']}: tool_verified for {fact} needs receipt_ids and a verifier")
+                        continue
+                    try:
+                        unknown = [r for r in receipts if not receipt_ok(r)]
+                    except Exception as exc:                  # Loci down or without the lookup: ask again next pass
+                        warnings.append(f"grader {grader['name']}: cannot verify receipts for {fact}: {exc!r}"[:300])
+                        retry = True
+                        continue
+                    if unknown:
+                        warnings.append(f"grader {grader['name']}: {fact} cites receipts Loci does not accept: {unknown[:3]}")
+                        continue
                 graded[fact] = grade
     return graded, warnings, retry
 
@@ -228,6 +244,7 @@ def run_pipeline(
     policy: Optional[dict] = None, run_cmd: Callable[..., Any] = subprocess.run,
     collect_cmd: Optional[list] = None, now: Callable[[], float] = time.time, db_path: Optional[str] = None,
     start: Optional[Callable[[], Any]] = None, find: Optional[Callable[[str], Any]] = None,
+    receipt_ok: Optional[Callable[[str], bool]] = None,
 ) -> dict:
     """One pass. `store`/`resolve` are the Loci writers (see loci_mcp_transport); `start()` makes sure the
     investigation exists. Returns the summary, which is also saved as `pipeline_status.json`."""
@@ -291,14 +308,14 @@ def run_pipeline(
                             summary["errors"].append(f"{pid}: denied after earlier write; retract findings")
                             entry["retract_pending"] = True
                     else:
-                        graded, warnings, retry = _grades_for(project, policy, db, run_cmd)
+                        graded, warnings, retry = _grades_for(project, policy, db, run_cmd, receipt_ok)
                         entry["grader_warnings"] = warnings
                         entry["grader_retry"] = retry
                         sessions = os.path.join(workdir, "sessions", f"{_safe(pid)}.txt")
                         info = {**policy["run_info"], "cairn_project_title": project["title"]}
                         wrote = cairn_loci_writer.run(
                             db, pid, None, os.path.join(workdir, "ledgers", f"{_safe(pid)}.json"), store, resolve=resolve,
-                            grades=graded, run_info=info, allow=True, find=find,
+                            grades=graded, run_info=info, allow=True, find=find, receipt_ok=receipt_ok,
                             guard=lambda facts, p=project: restricted_reason(
                                 policy, p["title"], "", "", "\n".join(f["description"] for f in facts)))
                         entry.update(result="written", facts_stored=len(wrote["stored"]),
@@ -351,6 +368,7 @@ def main(argv: Optional[list] = None) -> int:
             args.workdir, args.learn_dir, store=client.store, resolve=client.resolve, policy=load_policy(args.policy),
             collect_cmd=args.collect_cmd or None,
             find=lambda key: client.find_by_key(INVESTIGATION_ID, key),
+            receipt_ok=lambda receipt: client.receipt_evidence(INVESTIGATION_ID, receipt),
             start=lambda: client.start(INVESTIGATION_ID, "Cairn trial facts",
                                        "Facts from Cairn runs, stored model_asserted; grades are separate findings."))
     except Locked as exc:

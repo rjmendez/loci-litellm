@@ -595,3 +595,48 @@ def test_a_grade_left_behind_by_a_crash_after_the_fact_superseded_is_retired_on_
 def test_a_run_info_that_is_not_an_object_is_a_clear_error(env):
     with pytest.raises(ValueError, match="JSON object"):
         go(env, Recorder(), run_info=[1])
+
+
+def test_a_tool_verified_grade_cites_its_receipts_at_the_top_of_metadata_where_the_loci_gate_reads_them(env):
+    rec = Recorder()
+    go(env, rec, grades={"f1": {"tier": "tool_verified", "quality": 1.0, "receipt_ids": ["r1", "r2"]}},
+       receipt_ok=lambda r: True)
+    grade = [c for c in rec.calls if c["source"].startswith("cairn-grade:")][0]
+    assert grade["metadata"]["receipt_ids"] == ["r1", "r2"]
+    assert grade["metadata"]["cairn_grade"]["receipt_ids"] == ["r1", "r2"]
+    assert grade["evidence_provenance_tier"] == "tool_verified"
+
+
+def test_a_human_grade_has_no_receipt_ids_in_its_metadata(env):
+    rec = Recorder()
+    go(env, rec, grades={"f1": {"tier": "human_authored", "quality": 0.5}})
+    grade = [c for c in rec.calls if c["source"].startswith("cairn-grade:")][0]
+    assert "receipt_ids" not in grade["metadata"] and "receipt_ids" not in grade["metadata"]["cairn_grade"]
+
+
+def test_the_cli_verifies_tool_verified_receipts_through_the_loci_client(env, monkeypatch, capsys):
+    tmp, db, manifest, ledger = env
+    rec, asked = Recorder(), []
+
+    class FakeLoci:
+        def __init__(self, url):
+            self.store, self.resolve = rec.store, rec.resolve
+
+        def start(self, *args):
+            return None
+
+        def receipt_evidence(self, investigation_id, receipt):
+            asked.append((investigation_id, receipt))
+            return receipt == "good"
+
+    import loci_litellm.loci_mcp_transport as transport
+    monkeypatch.setattr(transport, "LociMcp", FakeLoci)
+    base = ["--db", db, "--project", "p", "--manifest", manifest, "--ledger", ledger,
+            "--loci-url", "http://127.0.0.1:8000/mcp"]
+    (tmp / "g.json").write_text(json.dumps({"f1": {"tier": "tool_verified", "quality": 1.0, "receipt_ids": ["bad"]}}))
+    with pytest.raises(ValueError, match="receipt 'bad', which the audit log does not know"):
+        w.main(base + ["--grades", str(tmp / "g.json")])
+    assert asked == [("cairn-trials", "bad")] and rec.calls == []
+    (tmp / "g.json").write_text(json.dumps({"f1": {"tier": "tool_verified", "quality": 1.0, "receipt_ids": ["good"]}}))
+    assert w.main(base + ["--grades", str(tmp / "g.json")]) == 0
+    assert json.loads(capsys.readouterr().out)["grades_stored"] == ["f1"]
