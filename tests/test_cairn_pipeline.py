@@ -12,6 +12,7 @@ import pytest
 
 from loci_litellm import cairn_pipeline as pl
 from loci_litellm.colony_router import session_hash
+from tests._cairn_fixtures import seal
 
 UUID_I1 = "11111111-1111-1111-1111-111111111111"
 
@@ -112,7 +113,15 @@ def test_an_unchanged_project_is_not_written_again_and_a_changed_one_supersedes(
     assert [r["finding_id"] for r in loci.resolved] == ["F1"]
 
 
-def test_a_grader_grades_the_fact_and_labels_follow_when_the_session_map_exists(box):
+def sealed(tmp, policy, **change):
+    """The policy's grader, run from a locked file that qualifies unless `change` spoils its lock entry."""
+    lock, sha = seal(tmp / "g", **change)
+    policy["graders"][0].update(lock=lock, sha256=sha, argv=["grade", str(tmp / "g" / "g.py"), "{db}", "{project}"])
+    return policy
+
+
+def label_box(box):
+    """One project whose session map leads to one routed call."""
     tmp, work = box
     make_db(work / "cairn.sqlite", [("p1", "shadow row fields", "completed", "name the fields", "ans")])
     (work / "sessions").mkdir()
@@ -122,6 +131,11 @@ def test_a_grader_grades_the_fact_and_labels_follow_when_the_session_map_exists(
     (learn / "shadow_rows.jsonl").write_text("\n".join([
         json.dumps({"kind": "decision", "decision_id": "d1", "session_hash": session_hash(UUID_I1), "task_class": "explore", "tier": "medium"}),
         json.dumps({"kind": "outcome", "decision_id": "d1", "arm": "arm-a", "ok": True})]) + "\n")
+    return tmp, work, learn
+
+
+def test_a_grader_grades_the_fact_and_labels_follow_when_the_session_map_exists(box):
+    tmp, work, learn = label_box(box)
     asked = []
 
     def fake_run(argv, **kw):
@@ -130,13 +144,44 @@ def test_a_grader_grades_the_fact_and_labels_follow_when_the_session_map_exists(
             "f001": {"tier": "deterministic_derived", "quality": 0.75}}}), stderr="")
 
     policy = pl.load_policy(None)
-    policy["graders"] = [{"name": "key", "match": "shadow row", "argv": ["grade", "{db}", "{project}"]}]
-    summary = go(box, Loci(), policy=policy, run_cmd=fake_run)
+    policy["graders"] = [{"name": "key", "match": "shadow row"}]
+    summary = go(box, Loci(), policy=sealed(tmp, policy), run_cmd=fake_run)
     entry = summary["projects"]["p1"]
-    assert asked == [["grade", str(work / "cairn.sqlite"), "p1"]]
+    assert asked == [["grade", str(tmp / "g" / "g.py"), str(work / "cairn.sqlite"), "p1"]]
     assert (entry["grades_stored"], entry["labels_new"], entry["ungraded"]) == (1, 1, [])
     label = json.loads((learn / "labels.jsonl").read_text().splitlines()[0])
     assert (label["arm"], label["quality"], label["attested"]) == ("arm-a", 0.75, False)
+
+
+@pytest.mark.parametrize("change,why", [
+    ({"entry_attack_round": None}, "no outside attack round is recorded in the lock"),
+    ({"result": "failed"}, "the outside attack round did not pass with 0 wrong passes"),
+    ("no lock", "it names no lock and sha256"),
+    ("other file", "its argv does not run the locked file"),
+    ("no such sha", "0 lock entries have sha256 000000000000"),
+])
+def test_grades_of_a_grader_that_does_not_qualify_are_stored_but_make_no_label(box, change, why):
+    tmp, work, learn = label_box(box)
+    policy = sealed(tmp, _graded_policy(), **(change if isinstance(change, dict) else {}))
+    if change == "no lock":
+        del policy["graders"][0]["lock"]
+    elif change == "other file":
+        policy["graders"][0]["argv"] = ["grade", str(tmp / "other" / "g.py")]
+    elif change == "no such sha":
+        policy["graders"][0]["sha256"] = "0" * 64
+    ok = _grader_says({"f001": {"tier": "deterministic_derived", "quality": 1.0}})
+    entry = go(box, Loci(), policy=policy, run_cmd=ok)["projects"]["p1"]
+    assert (entry["result"], entry["grades_stored"], "labels_new" in entry) == ("written", 1, False)
+    assert entry["labels"].startswith(f"not from this grader: key: {why}")
+    assert not (learn / "labels.jsonl").exists()
+
+
+def test_labels_follow_on_the_next_pass_once_the_grader_qualifies(box):
+    tmp, work, learn = label_box(box)
+    ok = _grader_says({"f001": {"tier": "deterministic_derived", "quality": 1.0}})
+    go(box, Loci(), policy=sealed(tmp, _graded_policy(), entry_attack_round=None), run_cmd=ok)
+    entry = go(box, Loci(), policy=sealed(tmp, _graded_policy()), run_cmd=ok)["projects"]["p1"]
+    assert (entry["labels_new"], entry["facts_stored"]) == (1, 0)
 
 
 def test_a_failing_grader_leaves_facts_ungraded_and_the_project_is_still_written(box):
@@ -281,7 +326,7 @@ def _grader_says(facts):
 def test_a_grader_that_failed_once_is_retried_on_the_next_pass(box):
     tmp, work = box
     make_db(work / "cairn.sqlite", [("p1", "shadow row fields", "completed", "name the fields", "ans")])
-    policy = _graded_policy()
+    policy = sealed(tmp, _graded_policy())
     go(box, Loci(), policy=policy, run_cmd=lambda argv, **kw: subprocess.CompletedProcess(argv, 3, stdout="", stderr="x"))
     ok = _grader_says({"f001": {"tier": "deterministic_derived", "quality": 1.0}})
     entry = go(box, Loci(), policy=policy, run_cmd=ok)["projects"]["p1"]
@@ -520,7 +565,7 @@ def test_a_restricted_project_loses_its_findings_and_labels_automatically(box):
         json.dumps({"kind": "decision", "decision_id": "d1", "session_hash": session_hash(UUID_I1), "task_class": "explore", "tier": "medium"}),
         json.dumps({"kind": "outcome", "decision_id": "d1", "arm": "arm-a", "ok": True})]) + "\n")
     loci = Loci()
-    policy = _graded_policy()
+    policy = sealed(tmp, _graded_policy())
     run_cmd = _grader_says({"f001": {"tier": "deterministic_derived", "quality": 1.0}})
     assert go(box, loci, policy=policy, run_cmd=run_cmd)["projects"]["p1"]["labels_new"] == 1
     _sql(db, "update facts set description='the 43,711 findings' where id='f001'")

@@ -34,6 +34,9 @@ Policy file (JSON, every key optional; `restricted_patterns` ADDS to these built
    "graders": [{"name": "c-fields", "match": "regex over title+goal", "argv": ["python", "grade.py", "{db}", "{project}"],
                 "timeout": 120}],            # stdout: {"facts": {"f001": {"tier": "deterministic_derived", "quality": 1.0}}}
    "allow_projects": ["proj_011"], "label_unattested": true, "run_info": {"cairn_commit": "8e7e0ea"}}
+A grader's grades reach Loci as separate findings, but they become router labels only when the grader entry also has
+"lock" and "sha256", its argv runs that very file, and cairn_grader_gate says it qualifies (sealed, and an outside
+attack round passed). Otherwise the project's entry says `labels: "not from this grader: ..."`.
 `label_unattested` is true because the session map is collected by the operator from the worker container, not
 claimed by a caller; the labels then carry `attested: false`.
 """
@@ -51,6 +54,7 @@ import time
 from typing import Any, Callable, Optional
 
 from loci_litellm import cairn_labeller, cairn_loci_writer
+from loci_litellm.cairn_grader_gate import GateError, load_grader
 from loci_litellm.cairn_loci_writer import GRADE_TIERS, INVESTIGATION_ID
 
 FINISHED = ("completed", "stopped")
@@ -221,6 +225,20 @@ def _run_grader(grader: dict, db_path: str, project: str, run_cmd: Callable[...,
     return facts
 
 
+def _label_block(grader: dict) -> Optional[str]:
+    """Why this policy grader's grades may not become router labels, or None."""
+    if not grader.get("lock") or not grader.get("sha256"):
+        return "it names no lock and sha256"
+    try:
+        sealed = load_grader(grader["lock"], grader["sha256"])
+    except GateError as exc:
+        return str(exc)
+    here = os.path.normcase(os.path.abspath(sealed.path))
+    if here not in {os.path.normcase(os.path.abspath(str(a))) for a in grader["argv"]}:
+        return "its argv does not run the locked file"
+    return sealed.why_not
+
+
 def _grades_for(project: dict, policy: dict, db_path: str, run_cmd: Callable[..., Any],
                 receipt_ok: Optional[Callable[[str], bool]] = None) -> tuple:
     """({fact: {tier, quality}}, [warnings], retry); a failing grader leaves the facts ungraded and says so. `retry`
@@ -261,7 +279,7 @@ def _grades_for(project: dict, policy: dict, db_path: str, run_cmd: Callable[...
                     if unknown:
                         warnings.append(f"grader {grader['name']}: {fact} cites receipts Loci does not accept: {unknown[:3]}")
                         continue
-                graded[fact] = grade
+                graded[fact] = {**grade, "grader": grader["name"]}
     return graded, warnings, retry
 
 
@@ -341,7 +359,11 @@ def run_pipeline(
     """One pass. `store`/`resolve` are the Loci writers (see loci_mcp_transport); `start()` makes sure the
     investigation exists. Returns the summary, which is also saved as `pipeline_status.json`."""
     policy = policy or load_policy(None)
-    policy_hash = _sha(json.dumps(policy, sort_keys=True))
+    blocked: dict = {}
+    for grader in policy["graders"]:                 # two graders of one name: one that does not qualify blocks both
+        blocked[grader["name"]] = blocked.get(grader["name"]) or _label_block(grader)
+    # a grader that starts to qualify changes the hash, so its projects are looked at again and get their labels
+    policy_hash = _sha(json.dumps([policy, blocked] if None in blocked.values() else policy, sort_keys=True))
     os.makedirs(workdir, exist_ok=True)
     summary: dict = {"at": now(), "collected": None, "projects": {}, "errors": [], "unfinished": []}
     lock_path = os.path.join(workdir, "pipeline.lock")
@@ -488,8 +510,12 @@ def run_pipeline(
                                      facts_existing=len(wrote["existing"]), grades_stored=len(wrote["grades_stored"]),
                                      ungraded=sorted(f for f in project["facts"] if f not in graded
                                                      and f not in ("origin", "goal")))
-                        if graded and os.path.exists(sessions):
-                            quality = {f: g["quality"] for f, g in graded.items()}
+                        shut = sorted({f"{g['grader']}: {blocked[g['grader']]}" for g in graded.values()
+                                       if blocked[g["grader"]]})
+                        quality = {f: g["quality"] for f, g in graded.items() if not blocked[g["grader"]]}
+                        if shut:
+                            entry["labels"] = "not from this grader: " + "; ".join(shut)
+                        if quality and os.path.exists(sessions):
                             labelled = cairn_labeller.run(
                                 db, sessions, "", learn_dir, include_unattested=bool(policy["label_unattested"]),
                                 grades=cairn_labeller.check_grades(pid, quality))
@@ -497,7 +523,7 @@ def run_pipeline(
                             entry["labels_regrade_ignored"] = len(labelled["labels_regrade_ignored"])
                             if labelled["labels_regrade_ignored"]:
                                 entry["warning"] = "a fact's grade changed after its label was written; the router keeps the old label"
-                        elif graded:
+                        elif quality:
                             entry["labels"] = "no session map yet"
                     state["projects"][pid] = {"fingerprint": fp, "result": entry["result"], "at": now()}
                     if prior.get("absent"):

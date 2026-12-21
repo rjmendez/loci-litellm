@@ -1,0 +1,14 @@
+{
+ "lock": "C:\\path\\to\\graders.lock",
+ "grader_sha256": "<full sha256 of a grader in the lock>",
+ "grader_argv": ["wsl", "-d", "Debian", "-u", "root", "--", "timeout", "600", "python3", "-B", "-I", "{grader}", "{snapshot}", "{claims}", "{out}"],
+ "wsl_paths": true,
+ "grader_timeout": 660,
+ "kinds": [{"name": "Q1", "match": "\\bQ1\\b", "snapshot": "/root/cairn-review/snapshot/fw"}],
+ "trusted": "cairn-verified",
+ "configurations": {},
+ "cost_key_aliases": {},
+ "compare": {"min_projects": 5, "min_samples": 20, "alpha": 0.05},
+ "gap_investigations": [],
+ "max_failures": 2
+}

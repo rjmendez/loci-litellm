@@ -335,6 +335,28 @@ from the outcome path at most every `LOCI_ROUTER_LABEL_POLL_S`, each `label_id` 
 `LOCI_ROUTER_LABEL_WEIGHT` (20) pseudo-counts in one discount step and counts once toward the 30-outcome proof, so a
 merge outweighs a single call's heuristic label without decaying the cell's other evidence or proving a cell alone.
 
+## Cairn loop
+
+`loci_litellm.cairn_loop` runs after `cairn_pipeline` on the same collected database copy and makes no LLM call:
+
+1. runs the grader named by sha256 in the loop policy on the typed claims of finished, approved projects;
+2. turns its grades into Loci promotions (`--promote`) and router labels (`--write-labels`), and takes both back when the
+   grader is revoked or the project is no longer approved;
+3. writes `scorecard.json`: shares, cost, repeated work, failures, and comparisons only where there is enough data;
+4. writes `next_work.md`: a draft for a person. Nothing here can create or start a Cairn project.
+
+Without the two flags it writes only under `--out`. The flags do nothing until the grader qualifies
+(`loci_litellm/cairn_grader_gate.py`): sealed with full validation scores, and an `attack_round` in its lock entry:
+
+```json
+"attack_round": {"result": "passed", "wrong_passes": 0, "grader_sha256": "<this grader>", "by": "<attacker>",
+                 "author": "<who wrote the grader>", "report": "<file beside the lock>", "report_sha256": "<its sha256>"}
+```
+
+Only facts that state claims as JSON lines (`path`, `line_start`, `line_end`, `symbol`, `value`) can be graded, so a
+project's goal has to ask for them; `next_work.md` carries the wording. Example policy: `deploy/cairn_loop_policy.example.json`.
+Scheduled run: `deploy/run_cairn_loop.ps1`. Scratch claims for the scorecard: `deploy/cairn_collect_scratch.sh`.
+
 ## License
 
 MIT. See `LICENSE`.

@@ -7,8 +7,15 @@ import json
 import pytest
 
 from loci_litellm import cairn_review_loop as loop
+from tests._cairn_fixtures import seal
 
 INV = "q__bma360-review__s0"
+SHA = "5" * 64
+
+
+def gate(sha):
+    """Only the grader of these plans qualifies; the real gate is tested in test_cairn_grader_gate."""
+    return None if sha == SHA else f"not {sha}"
 
 
 def claim(n, text):
@@ -19,20 +26,20 @@ def claim(n, text):
         "metadata": {"idempotency_key": key, "run_id": "run", "engine_claim_n": n}}}
 
 
-def grade(ckey, result):
+def grade(ckey, result, sha=SHA):
     return {"tool": "investigation_store", "args": {
         "investigation_id": INV, "finding_type": "observed", "source": "grader:grade_q1_v2.py",
         "text": f"grade {result} (claim {ckey})", "evidence_provenance_tier": "deterministic_derived",
         "derived_from": [f"<finding id of {ckey}>"],
-        "metadata": {"idempotency_key": f"{ckey}:g", "result": result}}}
+        "metadata": {"idempotency_key": f"{ckey}:g", "result": result, "receipt": {"grader_sha256": sha}}}}
 
 
-def make_plan(extra=()):
+def make_plan(extra=(), sha=SHA):
     k0, c0 = claim(0, "A is 1")
     k1, c1 = claim(1, "B is 2")
     _, c2 = claim(2, "C is 3")
     calls = [{"tool": "investigation_start", "args": {"investigation_id": INV, "context": "{}"}},
-             c0, grade(k0, "pass"), c1, grade(k1, "fail"), c2, *extra]
+             c0, grade(k0, "pass", sha), c1, grade(k1, "fail", sha), c2, *extra]
     return {"summary": {"ok": True, "problems": []}, "calls": calls}
 
 
@@ -171,7 +178,7 @@ def executed(tmp_path, plan=None):
 
 def test_promote_copies_only_passing_claim_with_its_grade(tmp_path):
     rec, led = executed(tmp_path)
-    out = loop.promote(make_plan(), led, rec.store, TRUSTED, start=rec.start)
+    out = loop.promote(make_plan(), led, rec.store, TRUSTED, gate=gate, start=rec.start)
     assert out["promoted"] == ["run:0:abc0"]
     assert out["skipped"] == [{"key": "run:1:abc1", "why": "grade result 'fail'"},
                               {"key": "run:2:abc2", "why": "no grade"}]
@@ -190,24 +197,54 @@ def test_unverifiable_and_missing_results_do_not_promote(tmp_path):
         plan = make_plan()
         plan["calls"][2]["args"]["metadata"]["result"] = result
         rec, led = executed(tmp_path, plan)
-        out = loop.promote(plan, led, rec.store, TRUSTED)
+        out = loop.promote(plan, led, rec.store, TRUSTED, gate=gate)
         assert (rec.stores, out["promoted"]) == ([], [])
         assert out["skipped"][0] == {"key": "run:0:abc0", "why": f"grade result {result!r}"}
         (tmp_path / "l.json").unlink()
 
 
+@pytest.mark.parametrize("sha", ["6" * 64, None])
+def test_a_grade_from_a_grader_that_does_not_qualify_does_not_promote(tmp_path, sha):
+    plan = make_plan([second_grade("run:0:abc0", "pass", "g2")])          # one good grade does not excuse the other
+    plan["calls"][-1]["args"]["metadata"]["receipt"] = {"grader_sha256": sha} if sha else "none"
+    rec, led = executed(tmp_path, plan)
+    out = loop.promote(plan, led, rec.store, TRUSTED, gate=gate, start=rec.start)
+    assert (rec.stores, rec.starts, out["promoted"]) == ([], [], [])
+    assert out["skipped"][0] == {"key": "run:0:abc0", "why": f"grader does not qualify: not {sha}"}
+
+
+def test_withdraw_resolves_every_promoted_finding_once_and_survives_a_crash(tmp_path):
+    rec, led = executed(tmp_path)
+    loop.promote(make_plan(), led, rec.store, TRUSTED, gate=gate)
+    calls, down = [], [True]
+
+    def resolve(**kw):
+        calls.append(kw)
+        if len(calls) == 2 and down.pop():
+            raise RuntimeError("loci down")
+    with pytest.raises(RuntimeError, match="loci down"):
+        loop.withdraw(led, resolve, TRUSTED, reason="revoked")
+    first, second = calls[0]["finding_id"], calls[1]["finding_id"]
+    assert sorted([first, second]) == [f"{TRUSTED}#1", f"{TRUSTED}#2"]
+    assert loop.withdraw(led, resolve, TRUSTED, reason="revoked") == [second]
+    assert calls[2] == {"investigation_id": TRUSTED, "finding_id": second, "resolution": "superseded"}
+    assert loop.withdraw(led, resolve, TRUSTED, reason="revoked") == [] and len(calls) == 3
+    kept = json.loads(open(led, encoding="utf-8").read())
+    assert kept["promoted"] == {} and {w["reason"] for w in kept["withdrawn"].values()} == {"revoked"}
+
+
 def test_promote_twice_is_a_noop(tmp_path):
     rec, led = executed(tmp_path)
-    loop.promote(make_plan(), led, rec.store, TRUSTED)
+    loop.promote(make_plan(), led, rec.store, TRUSTED, gate=gate)
     n = len(rec.stores)
-    out = loop.promote(make_plan(), led, rec.store, TRUSTED)
+    out = loop.promote(make_plan(), led, rec.store, TRUSTED, gate=gate)
     assert (len(rec.stores), out["existing"], out["promoted"]) == (n, ["run:0:abc0"], [])
 
 
 def test_two_passing_grades_promote_the_claim_once(tmp_path):
     plan = make_plan([second_grade("run:0:abc0", "pass", "g2")])
     rec, led = executed(tmp_path, plan)
-    out = loop.promote(plan, led, rec.store, TRUSTED)
+    out = loop.promote(plan, led, rec.store, TRUSTED, gate=gate)
     assert out["promoted"] == ["run:0:abc0"]
     assert rec.texts(TRUSTED).count("A is 1") == 1
 
@@ -215,7 +252,7 @@ def test_two_passing_grades_promote_the_claim_once(tmp_path):
 def test_one_failing_grade_keeps_the_claim_in_quarantine(tmp_path):
     plan = make_plan([second_grade("run:0:abc0", "fail", "g2")])
     rec, led = executed(tmp_path, plan)
-    out = loop.promote(plan, led, rec.store, TRUSTED)
+    out = loop.promote(plan, led, rec.store, TRUSTED, gate=gate)
     assert (rec.stores, out["promoted"]) == ([], [])
     assert out["skipped"][0] == {"key": "run:0:abc0", "why": "grade result 'fail'"}
 
@@ -225,7 +262,7 @@ def test_promote_refuses_a_plan_changed_after_quarantine(tmp_path):
     rec, led = executed(tmp_path, plan)
     tampered = make_plan()
     tampered["calls"][4]["args"]["metadata"]["result"] = "pass"      # failed claim 1 flipped to pass
-    out = loop.promote(tampered, led, rec.store, TRUSTED)
+    out = loop.promote(tampered, led, rec.store, TRUSTED, gate=gate)
     assert out["promoted"] == ["run:0:abc0"]
     assert {"key": "run:1:abc1", "why": "claim or grade not in quarantine as planned"} in out["skipped"]
     assert "B is 2" not in rec.texts()
@@ -235,8 +272,8 @@ def test_promote_crash_between_claim_and_grade_does_not_duplicate(tmp_path):
     rec, led = executed(tmp_path)
     rec.fail_on = lambda kw: kw["evidence_provenance_tier"] == "deterministic_derived"
     with pytest.raises(RuntimeError, match="loci down"):
-        loop.promote(make_plan(), led, rec.store, TRUSTED)
-    out = loop.promote(make_plan(), led, rec.store, TRUSTED, find=lambda inv, key: None)
+        loop.promote(make_plan(), led, rec.store, TRUSTED, gate=gate)
+    out = loop.promote(make_plan(), led, rec.store, TRUSTED, gate=gate, find=lambda inv, key: None)
     assert out["promoted"] == ["run:0:abc0"]
     assert rec.texts(TRUSTED) == ["A is 1", "grade pass (claim run:0:abc0)"]
 
@@ -244,15 +281,15 @@ def test_promote_crash_between_claim_and_grade_does_not_duplicate(tmp_path):
 def test_promote_crash_without_find_refuses(tmp_path):
     rec, led = executed(tmp_path)
     rec.fail_on = lambda kw: kw["evidence_provenance_tier"] == "deterministic_derived"
-    with pytest.raises(RuntimeError):
-        loop.promote(make_plan(), led, rec.store, TRUSTED)
+    with pytest.raises(RuntimeError, match="loci down"):
+        loop.promote(make_plan(), led, rec.store, TRUSTED, gate=gate)
     with pytest.raises(loop.PlanError, match="was in flight"):
-        loop.promote(make_plan(), led, rec.store, TRUSTED)
+        loop.promote(make_plan(), led, rec.store, TRUSTED, gate=gate)
 
 
 def test_promote_before_execute_promotes_nothing(tmp_path):
     rec = Recorder()
-    out = loop.promote(make_plan(), str(tmp_path / "l.json"), rec.store, TRUSTED, start=rec.start)
+    out = loop.promote(make_plan(), str(tmp_path / "l.json"), rec.store, TRUSTED, gate=gate, start=rec.start)
     assert (rec.stores, rec.starts, out["promoted"]) == ([], [], [])
     assert out["skipped"][0] == {"key": "run:0:abc0", "why": "claim or grade not in quarantine as planned"}
 
@@ -260,10 +297,10 @@ def test_promote_before_execute_promotes_nothing(tmp_path):
 @pytest.mark.parametrize("target", ["Q__x", " q__x"])
 def test_promote_into_quarantine_is_refused(tmp_path, target):
     with pytest.raises(loop.PlanError, match="must not be a quarantine"):
-        loop.promote(make_plan(), str(tmp_path / "l.json"), Recorder().store, target)
+        loop.promote(make_plan(), str(tmp_path / "l.json"), Recorder().store, target, gate=gate)
 
 
-def test_main_runs_plan_and_promotes_via_the_transport(tmp_path, monkeypatch):
+def test_main_runs_plan_and_promotes_via_the_transport(tmp_path, monkeypatch, capsys):
     class Client:
         calls = []
         contexts = []
@@ -286,10 +323,15 @@ def test_main_runs_plan_and_promotes_via_the_transport(tmp_path, monkeypatch):
     import loci_litellm.loci_mcp_transport as tr
     monkeypatch.setattr(tr, "LociMcp", Client)
     plan_f = tmp_path / "plan.json"
-    plan = make_plan()
+    lock, sha = seal(tmp_path / "g")
+    plan = make_plan(sha=sha)
     plan["calls"][0]["args"]["context"] = {"kind": "agent_run_quarantine", "run_id": "run"}
     plan_f.write_text(json.dumps(plan))
-    assert loop.main(["--plan", str(plan_f), "--ledger", str(tmp_path / "l.json"), "--trusted", TRUSTED]) == 0
+    argv = ["--plan", str(plan_f), "--ledger", str(tmp_path / "l.json"), "--trusted", TRUSTED]
+    with pytest.raises(SystemExit):
+        loop.main(argv)
+    assert Client.calls == [] and "--trusted needs --lock" in capsys.readouterr().err
+    assert loop.main([*argv, "--lock", lock]) == 0
     assert [c for c in Client.calls if c[0] == "store" and c[1] == TRUSTED] == [
         ("store", TRUSTED, "A is 1"), ("store", TRUSTED, "grade pass (claim run:0:abc0)")]
     assert Client.calls[0] == ("start", INV)
