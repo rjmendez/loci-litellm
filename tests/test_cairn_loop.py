@@ -318,7 +318,7 @@ def test_the_command_line_writes_only_with_its_flags(box, monkeypatch, capsys):
 
         def call(self, tool, **kw):
             assert tool == "investigation_load"
-            return {"recent_findings": []}
+            return {"manifest": {"acl": []}, "recent_findings": []}
     monkeypatch.setattr(tr, "LociMcp", Client)
     (box.tmp / "pol.json").write_text(json.dumps({"allow_projects": ["p1"]}))
     (box.tmp / "loop.json").write_text(json.dumps(loop_policy(lock, digest)))

@@ -113,11 +113,17 @@ def test_loci_gaps_are_the_open_ones(tmp_path):
              {"id": "g2", "record_type": "gap", "text": "done", "resolution": "fixed"},
              {"id": "g3", "record_type": "gap", "text": "wrong", "retracted": True},
              {"id": "g4", "record_type": "observed", "text": "a fact"}]
-    gaps = nw.open_gaps({"recent_findings": found})
+    gaps = nw.open_gaps({"manifest": {"acl": []}, "recent_findings": found})
     assert gaps == [{"id": "g1", "text": "no base station check"}]
     got = draft(tmp_path, {"proj_1": DONE}, gaps=[{**gaps[0], "investigation": "inv"}])
     assert [(i["ref"], i["ask"], i["origin"]) for i in got["items"]] == [("inv/g1", "no base station check", "")]
     assert "NEEDS AN ORIGIN" in nw.render(got)
+
+
+@pytest.mark.parametrize("manifest", [None, {}, {"acl": ["someone"]}, {"acl": [], "restricted": True}])
+def test_gaps_of_a_restricted_investigation_are_refused(manifest):
+    with pytest.raises(ValueError, match="restricted or has an access list"):
+        nw.open_gaps({"manifest": manifest, "recent_findings": [{"id": "g1", "record_type": "gap", "text": "x"}]})
 
 
 def test_text_is_one_redacted_bounded_line():

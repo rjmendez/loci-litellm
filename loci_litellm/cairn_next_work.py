@@ -48,7 +48,11 @@ def clean(text: object, limit: int) -> str:
 
 
 def open_gaps(loaded: Mapping) -> list:
-    """The open gap findings of an investigation_load answer: [{id, text}]."""
+    """The open gap findings of an investigation_load answer: [{id, text}]. An investigation that is restricted, or does
+    not say that it is open to all, is refused: a draft is meant for hosted models."""
+    manifest = loaded.get("manifest")
+    if not isinstance(manifest, dict) or manifest.get("acl") != [] or manifest.get("restricted"):
+        raise ValueError("the investigation is restricted or has an access list")
     return [{"id": str(f["id"]), "text": _WRAPPED.sub(r"\1", str(f.get("text") or ""))} for f in loaded.get("recent_findings") or []
             if f.get("record_type") == "gap" and (f.get("resolution") or "open") == "open" and not f.get("retracted")]
 
