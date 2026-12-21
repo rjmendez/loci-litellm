@@ -1,0 +1,2 @@
+# run inside Linux: a CRLF checkout breaks them
+*.sh text eol=lf

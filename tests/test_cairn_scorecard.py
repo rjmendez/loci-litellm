@@ -112,6 +112,7 @@ def test_repeated_work(change, expected):
 def test_a_retry_of_an_intent_that_gave_nothing_is_not_a_repeat():
     first, second = intent("i1", None, "map a.c", "0", None), intent("i2", "f002", "read a.c", "3", "4")
     assert sc.repeats([first, second]) == []
+    assert sc.repeats([{**first, "concluded": "2"}, second]) == []          # ended, but with no fact
     assert sc.repeats([{**first, "to": "f001", "concluded": "2"}, second]) == ["i2"]
 
 
