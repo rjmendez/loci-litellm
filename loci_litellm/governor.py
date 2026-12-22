@@ -8,6 +8,8 @@ What it does, per request, before the call:
       (1 + retries); the actual cost replaces it when the call settles.
   G2  an hourly trigger downgrades; a higher hourly line rejects non-interactive callers.
 Interactive callers are downgraded, never rejected, until the absolute stop (default 1.5 x the hard cap).
+An entry with `model_info.loci_router_arm: false` (the same opt-out the colony router honours) is never a downgrade
+target; a caller that names it is still governed like any other alias.
 A tool-carrying request over a hard cap is rejected (HTTP 429, `reason` and the cap in the body); a tool-free one
 is routed to the cheapest adequate arm if that fits under the cap, and rejected if it does not.
 
@@ -183,6 +185,7 @@ class Arm:
     local: bool = False
     card: str = ""                            # the device a local arm runs on (concurrency is limited per card)
     remote: bool = False                      # served off-machine despite looking local (an Ollama cloud tag)
+    routable: bool = True                     # False = `model_info.loci_router_arm: false`: never a downgrade target
 
     @property
     def price_in(self) -> Decimal:
@@ -258,6 +261,7 @@ class Catalog:
                 out_per_mtok=_per_mtok(info.get("output_cost_per_token", params.get("output_cost_per_token"))),
                 supports_tools=info.get("supports_function_calling") is True,
                 max_input_tokens=ctx if isinstance(ctx, int) and not isinstance(ctx, bool) else None,
+                routable=info.get("loci_router_arm") is not False,
                 local=bool(local), card=str(info.get("loci_card") or urlparse(str(params.get("api_base") or "")).netloc or name),
                 remote=any(params.get(key) for key in ("fallbacks", "context_window_fallbacks", "silent_model"))
                 or "cloud" in str(params.get("model") or "").lower()
@@ -396,12 +400,19 @@ def _group_adequate(arms: Sequence[Arm], req: Request, prompt_tokens: int) -> bo
     return all(a.max_input_tokens is None or a.max_input_tokens >= prompt_tokens for a in arms)
 
 
+def _routable(arms: Sequence[Arm]) -> bool:
+    """The Governor may move a request onto this alias. An alias with any arm opted out (`model_info.loci_router_arm:
+    false`, e.g. a CLI bridge) is only ever reached by a caller that names it; the Governor never picks it."""
+    return all(a.routable for a in arms)
+
+
 def cheapest_adequate(catalog: Catalog, req: Request, caps: Caps, *, exclude: Sequence[str] = ()) -> Optional[Candidate]:
-    """The alias with the lowest worst-case reservation that can serve the request (tools, context)."""
+    """The alias with the lowest worst-case reservation that can serve the request (tools, context). Aliases opted
+    out with `model_info.loci_router_arm: false` are never candidates."""
     completion = sanitize_max_tokens(req.max_tokens, caps.max_completion_ceiling)
     best: Optional[Candidate] = None
     for name, arms in catalog.groups().items():
-        if name in exclude or not _group_adequate(arms, req, req.prompt_tokens):
+        if name in exclude or not _routable(arms) or not _group_adequate(arms, req, req.prompt_tokens):
             continue
         cost = catalog.reservation(catalog.chain(name), req.prompt_tokens, completion)
         if best is None or cost < best.reservation:
@@ -496,7 +507,7 @@ def _high_cost_step(req: Request, spend: Decision, snap: Snapshot, caps: Caps, c
     ranks = catalog.price_ranks()
     completion = sanitize_max_tokens(req.max_tokens, caps.max_completion_ceiling)
     lower = [n for n, arms in catalog.groups().items()
-             if ranks[n] < ranks[target] and _group_adequate(arms, req, req.prompt_tokens)]
+             if ranks[n] < ranks[target] and _routable(arms) and _group_adequate(arms, req, req.prompt_tokens)]
     if not lower:
         return replace(spend, high_cost=True, notes=spend.notes + ("high_cost_no_alternative",))
     name = max(lower, key=lambda n: ranks[n])
