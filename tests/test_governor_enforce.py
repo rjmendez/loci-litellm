@@ -399,15 +399,27 @@ class RecordingSemaphore(asyncio.Semaphore):
         super().release()
 
 
-def test_default_limits_are_8_per_arm_2_per_card_and_12_global() -> None:
-    assert (Limits().arm, Limits().card, Limits().global_) == (8, 2, 12)
+CAPPED = Limits(global_=12, arm=8, card=2)   # the pre-2026-12-18 defaults; the limiter tests below exercise them explicitly
+
+
+def test_default_limits_are_effectively_unlimited_since_2026_12_18() -> None:
+    assert (Limits().arm, Limits().card, Limits().global_) == (1_000_000, 1_000_000, 1_000_000)
     limiter = ConcurrencyLimiter()
-    assert (limiter.limit_for("arm:x"), limiter.limit_for("card:g0"), limiter.limit_for("global"), limiter.wait_s) == (8, 2, 12, 30.0)
+    assert (limiter.limit_for("arm:x"), limiter.limit_for("card:g0"), limiter.limit_for("global"), limiter.wait_s) == (
+        1_000_000, 1_000_000, 1_000_000, 30.0)
+
+
+@pytest.mark.asyncio
+async def test_default_limits_admit_a_thirteenth_concurrent_call_to_one_arm_and_one_card() -> None:
+    limiter = ConcurrencyLimiter(wait_s=0.05)                                  # twin of the capped tests below
+    for i in range(13):
+        await limiter.acquire(f"c{i}", ["global", "arm:one", "card:g0"])
+    assert (limiter.in_use("global"), limiter.in_use("arm:one"), limiter.in_use("card:g0"), limiter.timeouts) == (13, 13, 13, 0)
 
 
 @pytest.mark.asyncio
 async def test_the_thirteenth_concurrent_call_waits_then_times_out_and_a_release_lets_the_next_in() -> None:
-    limiter = ConcurrencyLimiter(Limits(), wait_s=0.05)
+    limiter = ConcurrencyLimiter(CAPPED, wait_s=0.05)
     for i in range(12):
         await limiter.acquire(f"c{i}", ["global", f"arm:m{i}"])
     assert limiter.in_use("global") == 12
@@ -455,7 +467,7 @@ async def test_a_slot_nobody_released_is_reclaimed_after_its_ttl() -> None:
 @pytest.mark.asyncio
 async def test_ninth_call_to_one_cloud_alias_gets_503_retry_after_and_its_reservation_is_released(tmp_path: Path) -> None:
     store = RecordingStore()
-    limiter = ConcurrencyLimiter(Limits(), wait_s=0.05)
+    limiter = ConcurrencyLimiter(CAPPED, wait_s=0.05)
     g = make_governor(tmp_path, store, caps(), cat=cat(), limiter=limiter)
     ids = []
     for _ in range(8):
@@ -477,7 +489,7 @@ async def test_ninth_call_to_one_cloud_alias_gets_503_retry_after_and_its_reserv
 async def test_local_arms_are_limited_per_card(tmp_path: Path) -> None:
     local = cat(MODEL_LIST + [entry("lone", 0, loci_local=True, loci_card="gpu0"), entry("pair", 0, loci_local=True, loci_card="gpu0"),
                               entry("solo", 0, loci_local=True, loci_card="gpu1")])
-    limiter = ConcurrencyLimiter(Limits(), wait_s=0.05)
+    limiter = ConcurrencyLimiter(CAPPED, wait_s=0.05)
     g = make_governor(tmp_path, RecordingStore(), caps(), cat=local, limiter=limiter)
     assert await g.admit(body("lone", tokens=10)) is None
     assert await g.admit(body("pair", tokens=10)) is None
