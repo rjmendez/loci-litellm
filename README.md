@@ -275,8 +275,9 @@ Enforcement also covers:
 - **High-cost share.** Arms are ranked by `model_info` price (never by name). A request for the top-ranked alias moves one
   rank down when that rank's spend today passes `high_cost_share` of the daily hard cap or it has had
   `high_cost_calls_per_hour` calls this hour; with no adequate lower arm the request stays put and is flagged.
-- **Concurrency.** Semaphores: 12 global, 8 per cloud alias, 2 per local device (`loci_card` in `model_info`, else the
-  api_base host). A call waits up to 30 s, then answers 503 `concurrency` with `Retry-After`; the slot is released when
+- **Concurrency.** Semaphores per key: global, per cloud alias, per local device (`loci_card` in `model_info`, else the
+  api_base host). Default caps are 1_000_000 each (effectively unlimited since 2026-12-18; they were 12 / 8 / 2). At a
+  cap a call waits up to 30 s, then answers 503 `concurrency` with `Retry-After`; the slot is released when
   the call succeeds, fails, is cancelled or errors in the Governor, and a slot nobody released is reclaimed after 30 min.
   In observe mode a full limiter is only recorded.
 
