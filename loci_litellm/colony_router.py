@@ -68,6 +68,7 @@ import logging
 import math
 import os
 import random
+import re
 import threading
 import time
 import uuid
@@ -428,10 +429,36 @@ def _owns(pending: tuple, caller: Optional[str], attested: Optional[str]) -> boo
     return principal is None or principal == _principal(pending[2], pending[6])
 
 
+_SESSION_ROLE_RE = re.compile(r"^exp\d+-(main|planner|goals|compactor|worker|btw)\b")
+
+
+def _task_class_from_session(session_id: str) -> Optional[str]:
+    """Fall back for a caller that sends `x-loci-session` but no `x-loci-task-class`. ARTEX's own
+    session id already encodes the role as its own suffix (`exp<task>-worker-i<N>`, `exp<task>-planner`,
+    `exp<task>-goals`, `exp<task>-compactor`, `exp<task>-btw-<id>` for a side question) -- added 2026-12-22
+    once ARTEX started sending `x-loci-session` but had no second header slot for task_class. Returns None
+    on no match, never a guess, so callers outside this pattern still read `unclassified`."""
+    m = _SESSION_ROLE_RE.match(session_id or "")
+    return f"artex-{m.group(1)}" if m else None
+
+
+def _tier_from_requested(requested: str) -> Optional[str]:
+    """Fall back for a caller with no `x-loci-tier` header: ARTEX's two routing profiles name the tier
+    directly in the model alias they request (`medium-tier`, `simple-tier`), so the alias itself is the
+    tier label -- added 2026-12-22 alongside the task_class fallback, same reason (no static per-profile
+    header on ARTEX's openai-format path). Only a literal `<word>-tier` alias matches; anything else (a
+    backing arm name, a raw model id) returns None and the caller keeps the `-` default."""
+    requested = (requested or "").strip()
+    return requested if re.fullmatch(r"[a-z0-9]+-tier", requested) else None
+
+
 def request_from_data(data: Mapping) -> RouteRequest:
     """Describe a LiteLLM request body. Session id, task class and tier come from metadata or the
     `x-loci-session` / `x-loci-task-class` / `x-loci-tier` headers; a delegated read-write run is flagged by
-    `metadata.delegated_write` or the header `x-loci-delegation: rw|write`."""
+    `metadata.delegated_write` or the header `x-loci-delegation: rw|write`. When a caller sends a session id
+    but no explicit task_class/tier, both fall back to a value derived from the session id's own role suffix
+    and the requested model alias respectively (see `_task_class_from_session` / `_tier_from_requested`); an
+    explicit header or metadata value always wins over the fallback."""
     metadata = _proxy_metadata(data)
     headers = _headers(data)
 
@@ -440,11 +467,19 @@ def request_from_data(data: Mapping) -> RouteRequest:
         return str(value) if value else default
 
     delegation = str(metadata.get("delegation") or headers.get("x-loci-delegation") or "").lower()
+    requested = str(data.get("model") or "")
+    session_id = pick("session_id", "x-loci-session", "")
+    task_class = pick("task_class", "x-loci-task-class", "unclassified")
+    if task_class == "unclassified":
+        task_class = _task_class_from_session(session_id) or task_class
+    tier = pick("tier", "x-loci-tier", "-")
+    if tier == "-":
+        tier = _tier_from_requested(requested) or tier
     return RouteRequest(
-        requested=str(data.get("model") or ""),
-        session_id=pick("session_id", "x-loci-session", ""),
-        task_class=pick("task_class", "x-loci-task-class", "unclassified"),
-        tier=pick("tier", "x-loci-tier", "-"),
+        requested=requested,
+        session_id=session_id,
+        task_class=task_class,
+        tier=tier,
         has_tools=needs_tools(dict(data)),
         delegated_write=bool(metadata.get("delegated_write")) or delegation in ("rw", "write"),
         cached_prefix=_has_cache_control(data) or bool(metadata.get("cached_prefix")),

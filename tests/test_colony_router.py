@@ -623,6 +623,40 @@ def test_request_is_described_from_metadata_and_headers() -> None:
     )
 
 
+def test_task_class_falls_back_to_the_session_ids_own_role_suffix() -> None:
+    data = {"model": "medium-tier", "metadata": {"headers": {"x-loci-session": "exp67-worker-i5546"}}}
+
+    assert request_from_data(data).task_class == "artex-worker"
+
+
+def test_task_class_fallback_never_fires_on_an_unrelated_session_id() -> None:
+    data = {"model": "medium-tier", "metadata": {"headers": {"x-loci-session": "s-1"}}}
+
+    assert request_from_data(data).task_class == "unclassified"
+
+
+def test_task_class_fallback_never_overrides_an_explicit_task_class() -> None:
+    data = {"model": "medium-tier",
+            "metadata": {"task_class": "summarize", "headers": {"x-loci-session": "exp67-worker-i5546"}}}
+
+    assert request_from_data(data).task_class == "summarize"
+
+
+def test_tier_falls_back_to_a_tier_shaped_model_alias() -> None:
+    assert request_from_data({"model": "medium-tier"}).tier == "medium-tier"
+    assert request_from_data({"model": "simple-tier"}).tier == "simple-tier"
+
+
+def test_tier_fallback_never_fires_on_a_backing_arm_name() -> None:
+    assert request_from_data({"model": "cf-claude-sonnet-5"}).tier == "-"
+
+
+def test_tier_fallback_never_overrides_an_explicit_tier_header() -> None:
+    data = {"model": "medium-tier", "metadata": {"headers": {"x-loci-tier": "custom"}}}
+
+    assert request_from_data(data).tier == "custom"
+
+
 def test_tools_and_later_turns_are_detected_and_plain_requests_are_not() -> None:
     plain = request_from_data({"model": "m", "messages": [{"role": "user", "content": "hi"}]})
     later = request_from_data({
