@@ -866,9 +866,9 @@ class ConcurrencyTimeout(Exception):
 
 @dataclass(frozen=True)
 class Limits:
-    global_: int = 12
-    arm: int = 8        # per cloud alias
-    card: int = 2       # per local device
+    global_: int = 1_000_000   # concurrency caps removed 2026-12-18 (were 12/8/2); effectively unlimited
+    arm: int = 1_000_000       # per cloud alias (was 8)
+    card: int = 1_000_000      # per local device (was 2)
 
 
 class ConcurrencyLimiter:
