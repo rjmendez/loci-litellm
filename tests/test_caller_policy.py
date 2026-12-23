@@ -1,4 +1,4 @@
-"""Hard caller policy for the verified Hermes identity.
+"""Hard caller policy for a verified identity (Hermes, Cairn).
 
 Stubs only the trust inputs (the envelope and the live router's model list); the policy logic runs for real.
 Each rejection has a positive twin.
@@ -7,6 +7,7 @@ Mutation runs (each reverted after):
   - removed the model allowlist check            -> test_invented_model_is_refused FAILED
   - removed the tool-args JSON check             -> test_malformed_tool_arguments_are_refused FAILED
   - made the broad except pass instead of 503    -> test_policy_error_fails_closed_for_a_verified_caller FAILED
+  - dropped "cairn" from ENFORCED_CLIENTS        -> test_cairn_invented_model_is_refused FAILED
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ from loci_litellm import caller_policy as cp
 from loci_litellm.envelope import Caps, ClientEntry, EnvelopeState
 
 SECRET = "hermes-test-secret-value"
+CAIRN_SECRET = "cairn-test-secret-value"
 GOOD_MODEL = "auto-router"
 MODELS = {"auto-router", "medium-tier", "complex-tier"}
 
@@ -28,7 +30,9 @@ MODELS = {"auto-router", "medium-tier", "complex-tier"}
 def _env() -> EnvelopeState:
     entry = ClientEntry(name="hermes", secret_sha256=hashlib.sha256(SECRET.encode()).hexdigest(),
                         cap_day=None, interactive=True, rw=False)
-    return EnvelopeState(caps=Caps(), enforce=True, day_timezone="local", clients={"hermes": entry},
+    cairn = ClientEntry(name="cairn", secret_sha256=hashlib.sha256(CAIRN_SECRET.encode()).hexdigest(),
+                        cap_day=20, interactive=False, rw=False)
+    return EnvelopeState(caps=Caps(), enforce=True, day_timezone="local", clients={"hermes": entry, "cairn": cairn},
                          level="L0", alarm="", sha256="", source="envelope")
 
 
@@ -53,6 +57,10 @@ def _data(model: str, messages=None, headers=None) -> dict:
 
 def _hermes_headers(secret: str = SECRET) -> dict:
     return {"x-loci-client": "hermes", "x-loci-client-secret": secret}
+
+
+def _cairn_headers(secret: str = CAIRN_SECRET) -> dict:
+    return {"x-loci-client": "cairn", "x-loci-client-secret": secret}
 
 
 def _run(data: dict):
@@ -132,6 +140,37 @@ def test_extra_models_from_env_are_allowed(stub_identity_and_router, monkeypatch
     assert _run(_data("abliterated-model-large-v2", headers=_hermes_headers())) is None
     with pytest.raises(cp.PolicyRejection, match="not served"):
         _run(_data("abliterated-model-xl", headers=_hermes_headers()))
+
+
+def test_cairn_is_a_distinct_enforced_client() -> None:
+    assert cp.ENFORCED_CLIENTS == frozenset({"hermes", "cairn"})
+
+
+def test_cairn_known_model_and_valid_history_pass(stub_identity_and_router) -> None:
+    assert _run(_data(GOOD_MODEL, headers=_cairn_headers())) is None
+
+
+def test_cairn_invented_model_is_refused(stub_identity_and_router) -> None:
+    with pytest.raises(cp.PolicyRejection, match="model 'gpt-9-invented' is not served") as exc:
+        _run(_data("gpt-9-invented", headers=_cairn_headers()))
+    assert exc.value.status_code == 400 and exc.value.code == "model_not_allowed"
+
+
+def test_cairn_refusal_is_recorded_under_its_own_client_name(stub_identity_and_router) -> None:
+    with pytest.raises(cp.PolicyRejection):
+        _run(_data("gpt-9-invented", headers=_cairn_headers()))
+    lines = (stub_identity_and_router / cp.VIOLATIONS_FILE).read_text(encoding="utf-8").splitlines()
+    rows = [json.loads(line) for line in lines]
+    assert rows[0]["client"] == "cairn" and rows[0]["detail"] == "gpt-9-invented"
+
+
+def test_cairn_wrong_secret_is_not_enforced(stub_identity_and_router) -> None:
+    assert _run(_data("gpt-9-invented", headers=_cairn_headers(secret="wrong"))) is None
+
+
+def test_hermes_secret_does_not_authenticate_as_cairn(stub_identity_and_router) -> None:
+    # distinct clients, distinct secrets: one client's secret must not verify another's claimed name
+    assert _run(_data("gpt-9-invented", headers={"x-loci-client": "cairn", "x-loci-client-secret": SECRET})) is None
 
 
 # --- forced retrieval: a recall question must reach the memory tool before the model answers ---

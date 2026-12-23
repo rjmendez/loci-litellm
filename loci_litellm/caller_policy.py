@@ -1,4 +1,4 @@
-"""Hard request policy for a verified caller (the Hermes agent): enforced in the proxy, not advisory.
+"""Hard request policy for a verified caller (Hermes, Cairn): enforced in the proxy, not advisory.
 
 Applies only when the caller proved its identity: `x-loci-client` + `x-loci-client-secret` matching the owner
 envelope (see client_keys.identify). For that caller, a pre-call violation is a rejection, not a log line:
@@ -37,7 +37,7 @@ try:  # the proxy always has fastapi; offline tools may not
 except ImportError:  # pragma: no cover
     _RejectionBase = Exception  # type: ignore[assignment,misc]
 
-ENFORCED_CLIENTS = frozenset({"hermes"})
+ENFORCED_CLIENTS = frozenset({"hermes", "cairn"})
 VIOLATIONS_FILE = "policy_violations.jsonl"
 
 
@@ -247,6 +247,7 @@ class LociCallerPolicy(CustomLogger):
         if promise is not None:
             _record("unfulfilled_promise", "any", promise)
             logger.info("caller policy: unfulfilled promise, tool call required: %r", promise[:80])
+        enforced_as = "unknown"
         try:
             from loci_litellm.governor import loci_governor  # the governor owns the envelope (trust source)
 
@@ -255,17 +256,18 @@ class LociCallerPolicy(CustomLogger):
             who = identify(headers, env.clients, env.caps.anonymous_day)
             claimed = str(headers.get("x-loci-client") or "")
             if claimed.lower() in ENFORCED_CLIENTS and not (who.known and who.name in ENFORCED_CLIENTS):
-                # a claimed hermes call that did not verify is not enforced: say so, never pass silently
+                # a claimed enforced-client call that did not verify is not enforced: say so, never pass silently
                 logger.warning("caller policy: claimed client %r did NOT verify; policy not applied", claimed)
             if not (who.known and who.name in ENFORCED_CLIENTS):
                 return None
+            enforced_as = who.name
             self._enforce(data, who.name)
         except PolicyRejection:
             raise
         except Exception as exc:
             # a verified caller must not pass when the policy itself breaks
             logger.error("caller policy: failed closed for a verified caller: %r", exc)
-            _record("policy_error", "hermes", repr(exc))
+            _record("policy_error", enforced_as, repr(exc))
             raise PolicyRejection(503, "policy_error", "the request policy could not be evaluated") from exc
         return None
 
