@@ -626,11 +626,42 @@ def test_request_is_described_from_metadata_and_headers() -> None:
 def test_task_class_falls_back_to_the_session_ids_own_role_suffix() -> None:
     data = {"model": "medium-tier", "metadata": {"headers": {"x-loci-session": "exp67-worker-i5546"}}}
 
-    assert request_from_data(data).task_class == "artex-worker"
+    assert request_from_data(data).task_class == "worker"
+
+
+@pytest.mark.parametrize("session_id, task_class", [
+    ("exp67-worker-i5546", "worker"),
+    ("exp67-planner", "planner"),
+    ("exp67-goals", "goals"),
+    ("exp67-compactor", "compactor"),
+    ("exp67-main", "mainagent"),
+    ("exp67-btw-abc123", "sidequestion"),
+])
+def test_task_class_fallback_matches_every_artex_header_value_it_can_derive(session_id: str, task_class: str) -> None:
+    data = {"model": "medium-tier", "metadata": {"headers": {"x-loci-session": session_id}}}
+
+    assert request_from_data(data).task_class == task_class
+
+
+def test_task_class_fallback_matches_mainagent_spelled_out_in_full() -> None:
+    # Defends the word-boundary fix: a `main` alternative alone can't match `mainagent` in full because
+    # `\b` fails between "main" and "agent" (both word characters) -- `mainagent` needs its own
+    # alternative, tried before the shorter `main`.
+    data = {"model": "medium-tier", "metadata": {"headers": {"x-loci-session": "exp67-mainagent"}}}
+
+    assert request_from_data(data).task_class == "mainagent"
 
 
 def test_task_class_fallback_never_fires_on_an_unrelated_session_id() -> None:
     data = {"model": "medium-tier", "metadata": {"headers": {"x-loci-session": "s-1"}}}
+
+    assert request_from_data(data).task_class == "unclassified"
+
+
+def test_task_class_fallback_never_fires_on_a_chat_session_id() -> None:
+    # agent/chat.go has no `exp<task>-...` session id shape (bare or `conv-`-prefixed instead), so the
+    # fallback must not guess one; it degrades to `unclassified` like any other unrecognized session id.
+    data = {"model": "medium-tier", "metadata": {"headers": {"x-loci-session": "conv-abc123"}}}
 
     assert request_from_data(data).task_class == "unclassified"
 
@@ -640,6 +671,15 @@ def test_task_class_fallback_never_overrides_an_explicit_task_class() -> None:
             "metadata": {"task_class": "summarize", "headers": {"x-loci-session": "exp67-worker-i5546"}}}
 
     assert request_from_data(data).task_class == "summarize"
+
+
+def test_task_class_explicit_header_accepts_an_arbitrary_caller_vocabulary() -> None:
+    # The explicit x-loci-task-class header is an opaque label from the router's point of view -- it must
+    # not be restricted to ARTEX's own vocabulary. Cairn sends its own task-type vocabulary (reason/
+    # explore/bootstrap) on this same header.
+    data = {"model": "medium-tier", "metadata": {"headers": {"x-loci-task-class": "reason"}}}
+
+    assert request_from_data(data).task_class == "reason"
 
 
 def test_tier_falls_back_to_a_tier_shaped_model_alias() -> None:

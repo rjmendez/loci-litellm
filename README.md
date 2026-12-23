@@ -242,7 +242,7 @@ rotation), `STOP`, `PAUSE`, `envelope.toml`, `envelope.pin` and `audit/`.
 |---|---|
 | `LOCI_GOVERNOR` | `observe` (default; anything other than `enforce` is observe) or `enforce`. `enforce` takes effect only if the owner envelope is present, pinned and has `[governor] enforce = true`. |
 | `LOCI_GOVERNOR_DIR` | State directory (above). Also holds `policy_violations.jsonl` (caller-policy refusals). |
-| `LOCI_POLICY_EXTRA_MODELS` | unset | Comma-separated model names allowed for the verified `hermes` caller in addition to the live router's deployment names (`caller_policy`). Per call. |
+| `LOCI_POLICY_EXTRA_MODELS` | unset | Comma-separated model names allowed for a verified enforced caller (`hermes`, `cairn`) in addition to the live router's deployment names (`caller_policy`). Per call. |
 | `LOCI_POLICY_RECALL_PATTERNS` | built-in list (`remember`, `recall`, `earlier`, ...) | `||`-separated, case-insensitive substrings of the newest user turn that make `caller_policy` force the memory tool for the verified caller. Set but empty: no pattern forces it. Per call. |
 | `LOCI_GOVERNOR_LEDGER` | Cost ledger used to seed the counter (default: the cost ledger's own path). |
 | `LOCI_GOVERNOR_OWNER_KEY_FILE` | File with the owner's HMAC key; a matching signed `envelope_pin` entry in the audit chain accepts an envelope whose hash differs from the pin file. |
@@ -268,6 +268,13 @@ Enforcement also covers:
   missing secret is attributed to the `anonymous` bucket (its own cap, `anonymous_day`) and flagged `client_unknown`.
   There is no LiteLLM database and no virtual key: in the proxy tree this was written against, a non-master key with no
   database answers `No connected db.` (`user_api_key_auth.py`), so per-client caps live in the Governor.
+- **Hard caller policy (`caller_policy.py`).** `ENFORCED_CLIENTS` (today: `hermes`, `cairn`) names which verified
+  clients get a stricter pre-call policy on top of the per-client cap above: the model must be a live router
+  deployment (or in `LOCI_POLICY_EXTRA_MODELS`), prior tool-call arguments must parse as a JSON object, and a
+  recall-shaped question is forced to the memory tool when the caller offers one. A caller not in this set is
+  still identified and capped by the Governor; it just isn't held to these extra checks. Adding a new enforced
+  client is a one-line change to the frozenset plus the matching `[clients.<name>]` envelope entry -- the owner's
+  secret and cap, never committed to this repo.
 - **Prompt budget.** A cloud request over `prompt_tokens_max` (default 60,000) without a large-context lease has its
   injected retrieved context trimmed first, then is downgraded to the cheapest adequate arm, then is refused (413,
   `prompt_budget`). A lease is a token in `x-loci-lease` accepted by the `lease_validator` given to `Governor`; with none

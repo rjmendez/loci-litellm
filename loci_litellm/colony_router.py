@@ -429,17 +429,38 @@ def _owns(pending: tuple, caller: Optional[str], attested: Optional[str]) -> boo
     return principal is None or principal == _principal(pending[2], pending[6])
 
 
-_SESSION_ROLE_RE = re.compile(r"^exp\d+-(main|planner|goals|compactor|worker|btw)\b")
+_SESSION_ROLE_RE = re.compile(r"^exp\d+-(mainagent|main|planner|goals|compactor|worker|btw)\b")
+
+# Bare values must match ARTEX's own `x-loci-task-class` header vocabulary (PR #29: planner, worker,
+# compactor, mainagent, goals, chat, sidequestion) exactly, so a cell populated by this fallback and one
+# populated by the real header are the same cell. `main` is ARTEX's legacy transcript name for the main
+# agent (agent/mainagent.go keeps `exp%d-main` so existing transcripts still resolve) and `btw` is its
+# session-id name for a side question (server/side_questions.go: `exp%d-btw-<id>`) -- neither spelling
+# appears in the header vocabulary itself, so both are mapped to their header equivalent below. `chat`
+# has no `exp<task>-...` session id at all (agent/chat.go uses a bare/`conv-`-prefixed id), so it has no
+# case here and falls through to `unclassified` rather than a guessed pattern.
+_SESSION_ROLE_TASK_CLASS = {
+    "main": "mainagent",
+    "mainagent": "mainagent",
+    "planner": "planner",
+    "goals": "goals",
+    "compactor": "compactor",
+    "worker": "worker",
+    "btw": "sidequestion",
+}
 
 
 def _task_class_from_session(session_id: str) -> Optional[str]:
     """Fall back for a caller that sends `x-loci-session` but no `x-loci-task-class`. ARTEX's own
     session id already encodes the role as its own suffix (`exp<task>-worker-i<N>`, `exp<task>-planner`,
-    `exp<task>-goals`, `exp<task>-compactor`, `exp<task>-btw-<id>` for a side question) -- added 2026-12-22
-    once ARTEX started sending `x-loci-session` but had no second header slot for task_class. Returns None
-    on no match, never a guess, so callers outside this pattern still read `unclassified`."""
+    `exp<task>-goals`, `exp<task>-compactor`, `exp<task>-btw-<id>` for a side question, `exp<task>-main`
+    for the main agent) -- added 2026-12-22 once ARTEX started sending `x-loci-session` but had no second
+    header slot for task_class. Returns the SAME bare value ARTEX's real `x-loci-task-class` header now
+    sends (see `_SESSION_ROLE_TASK_CLASS`), so a cell keyed by this fallback and one keyed by the real
+    header never fork. Returns None on no match, never a guess, so callers outside this pattern (or a
+    `chat` session id, which this pattern can't recognize) still read `unclassified`."""
     m = _SESSION_ROLE_RE.match(session_id or "")
-    return f"artex-{m.group(1)}" if m else None
+    return _SESSION_ROLE_TASK_CLASS.get(m.group(1)) if m else None
 
 
 def _tier_from_requested(requested: str) -> Optional[str]:
