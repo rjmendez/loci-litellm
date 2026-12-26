@@ -10,6 +10,11 @@ instruction slot. The block carries the user's text and records written by any e
 as reference data. Collections are not filtered per tenant and the memory writer's write_collection is not
 searched unless it is listed in LOCI_GROUNDING_EXTRA_COLLECTIONS.
 
+Revocation (see revocation.py): every loci_memory search excludes retracted and superseded points and the sources
+in LOCI_GROUNDING_EXCLUDE_SOURCES, and the mnemosyne search excludes LOCI_GROUNDING_EXCLUDE_SOURCES_MNEMOSYNE.
+With LOCI_GROUNDING_REVOCATION_FILE set, hits the list revokes are also dropped. The list state and dropped counts
+are stored in the request metadata. A rejected filter fails that search; it is never retried unfiltered.
+
 Retrieval writes: each returned loci_memory point gets its ``pheromone`` payload field bumped (read-modify-write,
 uncapped). LOCI_PHERO_DEPOSIT_DISABLED=1 stops it. Requests marked ``loci_internal_call`` are not grounded.
 
@@ -22,7 +27,8 @@ LOCI_RECALL_VECTOR_NAME, LOCI_RECALL_MAX_CHARS, LOCI_EMBED_TIMEOUT, LOCI_QDRANT_
 LOCI_RANKER_W_{RELEVANCE,RECENCY,TRUST,TYPE}, LOCI_RECENCY_HALFLIFE_DAYS, LOCI_MMR_LAMBDA, LOCI_PHERO_BETA,
 LOCI_PHERO_HALFLIFE_H, LOCI_PHERO_DEPOSIT, LOCI_RECALL_EXPLORE_EPSILON. Read per request through the resolver:
 LOCI_GROUNDING_DISABLED, LOCI_PHERO_DEPOSIT_DISABLED, LOCI_TRUST_CLIENT_RAG, LOCI_CLIENT_RAG_OK_MARKERS,
-LOCI_HONOR_INTERNAL_CALL, LOCI_GROUNDING_AUDIT_FILE, LOCI_INVESTIGATION_ID, and the Qdrant and embedding endpoints.
+LOCI_HONOR_INTERNAL_CALL, LOCI_GROUNDING_AUDIT_FILE, LOCI_INVESTIGATION_ID, LOCI_GROUNDING_EXCLUDE_SOURCES,
+LOCI_GROUNDING_EXCLUDE_SOURCES_MNEMOSYNE, LOCI_GROUNDING_REVOCATION_FILE, and the Qdrant and embedding endpoints.
 
 Register in the proxy config.yaml:
     litellm_settings:
@@ -46,6 +52,7 @@ from typing import Any, Optional
 import httpx
 from litellm.integrations.custom_logger import CustomLogger
 from loci_litellm import embed_breaker as _embed_breaker
+from loci_litellm import revocation as _revocation
 from loci_litellm.backend_resolver import BackendResolver, build_embed_request, parse_embedding
 from loci_litellm.fileutil import append_line, env_int
 
@@ -198,6 +205,8 @@ class GroundingOutcome:
     status: str
     context: str = ""
     reason: str = ""
+    # {"list": state, "dropped": counts} once the searches have run
+    revocation: Optional[dict] = None
 
 
 class _EmbedUnavailable(Exception):
@@ -218,6 +227,7 @@ class LociGroundingHook(CustomLogger):
         super().__init__()
         self._resolver = resolver
         self._audit_errors_seen: set[str] = set()
+        self._list_state = ""
 
     # ── Main hook: async_pre_call_hook ──────────────────────────────────────
 
@@ -287,7 +297,7 @@ class LociGroundingHook(CustomLogger):
         tenant = _claimed_client(data) if _tenant_scope_enabled() else ""
         outcome = await self._ground(intent, tenant=tenant)
 
-        self._record_grounding_metadata(data, outcome.status, outcome.reason)
+        self._record_grounding_metadata(data, outcome.status, outcome.reason, outcome.revocation)
         if outcome.status != "grounded":
             self._inject_failure_notice(data, outcome.status, outcome.reason, surface)
             return data
@@ -316,6 +326,9 @@ class LociGroundingHook(CustomLogger):
         reason = metadata.get("loci_grounding_reason")
         if isinstance(reason, str) and re.fullmatch(r"[A-Za-z0-9_]{1,64}", reason):
             headers["x-loci-grounding-reason"] = reason
+        revocation = metadata.get("loci_grounding_revocation")
+        if isinstance(revocation, dict) and revocation.get("list") in ("ok", "stale", "missing", "unset"):
+            headers["x-loci-grounding-revocation"] = revocation["list"]
         return headers
 
     # ── Delivery audit ───────────────────────────────────────────────────────
@@ -576,7 +589,7 @@ class LociGroundingHook(CustomLogger):
         qfilter: Optional[dict] = None,
     ) -> list[dict]:
         """Search one Qdrant collection, return normalised hit dicts. ``qfilter``, when given, is sent as the
-        Qdrant ``filter`` (used for tenant scoping of the write collection)."""
+        Qdrant ``filter`` (tenant scoping and revocation). An error status raises; there is no unfiltered retry."""
         qdrant_url = self._resolver.qdrant_url()
         if not qdrant_url:
             return []
@@ -650,9 +663,8 @@ class LociGroundingHook(CustomLogger):
             "limit": top_k,
             "with_payload": True,
             "with_vector": False,
-            "filter": {
-                "must": [{"key": "investigation_id", "match": {"value": investigation_id}}],
-            },
+            "filter": _revocation.collection_filter(
+                "loci_memory", {"must": [{"key": "investigation_id", "match": {"value": investigation_id}}]}),
         }
 
         resp = await client.post(url, json=body, headers=headers)
@@ -689,7 +701,8 @@ class LociGroundingHook(CustomLogger):
         embedding failed, or every search failed).
 
         When tenant scoping is on, the write collection is filtered to ``tenant`` plus untagged records; the
-        curated/shared collections (mnemosyne, loci_sessions) are not filtered.
+        curated/shared collections (mnemosyne, loci_sessions) are not filtered per tenant. The revocation filter
+        and list apply in both cases.
         """
         qdrant_url = self._resolver.qdrant_url()
         if not qdrant_url:
@@ -721,6 +734,7 @@ class LociGroundingHook(CustomLogger):
             for col, cf, impf, named in COLLECTIONS:
                 # Scope only the write collection (where model Q/A lands); curated collections stay shared.
                 qfilter = _tenant_filter(tenant) if col == scope_collection else None
+                qfilter = _revocation.collection_filter(col, qfilter)
                 tasks.append(
                     self._search_collection(
                         client, col, vector, cf, impf, named, _RECALL_TOP_K, qfilter
@@ -750,11 +764,14 @@ class LociGroundingHook(CustomLogger):
                            "reason=all_collections_failed (%d searches)", searched)
             return GroundingOutcome(status="unavailable", reason="all_collections_failed")
 
+        # Before ranking, so a revoked record never takes a slot or receives pheromone.
+        all_hits, revocation = await self._apply_revocation_list(all_hits)
+
         if not all_hits:
             logger.warning("loci grounding: no matching context found for request (%d of %d searches failed)",
                            failed, searched)
             # With failed searches the store was only partly searched; the reason says so.
-            return GroundingOutcome(status="miss", reason=(
+            return GroundingOutcome(status="miss", revocation=revocation, reason=(
                 "no_matching_context_some_searches_failed" if failed else "no_matching_context"))
 
         all_hits = self._keyword_rerank(all_hits, intent)
@@ -783,9 +800,21 @@ class LociGroundingHook(CustomLogger):
         if not context:
             logger.warning("loci grounding: no matching context found for request (%d of %d searches failed)",
                            failed, searched)
-            return GroundingOutcome(status="miss", reason=(
+            return GroundingOutcome(status="miss", revocation=revocation, reason=(
                 "no_matching_context_some_searches_failed" if failed else "no_matching_context"))
-        return GroundingOutcome(status="grounded", context=context)
+        return GroundingOutcome(status="grounded", context=context, revocation=revocation)
+
+    async def _apply_revocation_list(self, hits: list[dict]) -> tuple[list[dict], dict]:
+        """Drop the hits LOCI_GROUNDING_REVOCATION_FILE revokes; return them with the list state and counts. An
+        unset or missing file drops nothing (the search filter still applied); a stale one is still applied."""
+        path = os.environ.get("LOCI_GROUNDING_REVOCATION_FILE", "").strip()
+        data, state = await asyncio.to_thread(_revocation.load_list, path)
+        if state != self._list_state:
+            self._list_state = state
+            if state in ("stale", "missing"):
+                logger.warning("loci grounding: revocation list is %s; only the search filter is known current", state)
+        kept, dropped = _revocation.drop_revoked(hits, data)
+        return kept, {"list": state, "dropped": dropped}
 
     # ── Ranking helpers ──────────────────────────────────────────────────────
 
@@ -1053,7 +1082,8 @@ class LociGroundingHook(CustomLogger):
         cls._record_injected_digest(data, context)
 
     @staticmethod
-    def _record_grounding_metadata(data: dict, status: str, reason: str = "") -> None:
+    def _record_grounding_metadata(data: dict, status: str, reason: str = "",
+                                   revocation: Optional[dict] = None) -> None:
         # Write to the bucket the request already has: `metadata` on chat-style routes, `litellm_metadata`
         # where the proxy keeps it there (messages-style routes). The header hook reads both.
         key = "metadata"
@@ -1068,6 +1098,8 @@ class LociGroundingHook(CustomLogger):
         metadata["loci_grounding_status"] = status
         if reason:
             metadata["loci_grounding_reason"] = reason
+        if revocation is not None:
+            metadata["loci_grounding_revocation"] = revocation
         data[key] = metadata
 
     def _mark_grounding_failure(self, data: dict, status: str, reason: str, surface: str = "chat") -> None:
