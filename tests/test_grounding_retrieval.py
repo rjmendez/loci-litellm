@@ -478,18 +478,27 @@ async def test_tenant_scope_filters_only_the_write_collection(qdrant, monkeypatc
 
     await hook._ground("alpha beta lookup", tenant="hermes")
 
-    # only the write collection (loci_memory) carries a tenant filter; curated ones do not
-    assert fake.search_filters.get("loci_memory") == gh._tenant_filter("hermes")
-    assert "mnemosyne" not in fake.search_filters and "loci_sessions" not in fake.search_filters
+    # only the write collection (loci_memory) carries a tenant clause; curated ones do not
+    assert fake.search_filters["loci_memory"]["should"] == [
+        {"is_empty": {"key": "tenant"}}, {"key": "tenant", "match": {"value": "hermes"}}]
+    assert fake.search_filters["mnemosyne"] == {"must_not": [{"key": "source", "match": {"any": ["loci-mcp"]}}]}
+    assert "loci_sessions" not in fake.search_filters
 
 
 @pytest.mark.asyncio
-async def test_tenant_scope_off_sends_no_filter(qdrant, monkeypatch) -> None:
-    # positive twin: with the flag unset (default), no collection is filtered even if a tenant is passed
+async def test_tenant_scope_off_sends_no_tenant_clause(qdrant, monkeypatch) -> None:
+    # positive twin: with the flag unset (default), only the revocation exclusions are sent
     monkeypatch.delenv("LOCI_GROUNDING_TENANT_SCOPE", raising=False)
     fake = qdrant({"mnemosyne": [], "loci_sessions": [], "loci_memory": [_point("a", "alpha beta", numeric_confidence=0.9)]})
     hook = LociGroundingHook(resolver=_Resolver(deposit_disabled=True))
 
     await hook._ground("alpha beta lookup", tenant="hermes")
 
-    assert fake.search_filters == {}
+    assert fake.search_filters == {
+        "loci_memory": {"must_not": [
+            {"key": "retracted", "match": {"value": True}},
+            {"key": "resolution", "match": {"value": "superseded"}},
+            {"key": "source", "match": {"any": ["reflection_loop_tick", "litellm"]}},
+        ]},
+        "mnemosyne": {"must_not": [{"key": "source", "match": {"any": ["loci-mcp"]}}]},
+    }

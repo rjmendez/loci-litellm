@@ -56,6 +56,14 @@ Behaviour to be aware of:
 - Retrieval writes. Each returned `loci_memory` point gets its `pheromone` field bumped (read-modify-write, not
   atomic, not capped) unless `LOCI_PHERO_DEPOSIT_DISABLED=1`. The deposits run concurrently and add up to one 0.5 s
   timeout to the request.
+- Revocation. `loci_memory` searches exclude points flagged `retracted` or `resolution: superseded` and the sources
+  in `LOCI_GROUNDING_EXCLUDE_SOURCES`; the `mnemosyne` search excludes the sources in
+  `LOCI_GROUNDING_EXCLUDE_SOURCES_MNEMOSYNE`. With `LOCI_GROUNDING_REVOCATION_FILE` set, hits whose id the list
+  names are dropped, and so are hits with no finding id whose text hash it names. The list state (`ok`, `stale`
+  after 48 h, `missing`, `unset`) and the dropped counts are in the request metadata
+  (`loci_grounding_revocation`); the state is also the `x-loci-grounding-revocation` response header. A stale list
+  is still applied. A search Qdrant rejects counts as failed and is not retried without the filter. Other
+  collections are not filtered.
 - The memory writer stores the first 300 characters of the prompt and the first `LOCI_MEM_MAX_CHARS` of the answer
   with no redaction, labelled `record_type=inferred, confidence=low, provenance=model_output`. Writes use
   `wait=false`, so success is not confirmed. Grounding searches `loci_memory`, so what one caller sent can be
@@ -94,6 +102,9 @@ Read once at import (restart to change) unless marked "per call". Defaults are t
 | `LOCI_QDRANT_API_KEY`, `QDRANT_API_KEY` | `[qdrant] api_key`, else empty | Qdrant API key. Per call. |
 | `LOCI_GROUNDING_DISABLED` | unset | `1`/`true`/`yes`/`on` skips grounding (status `skipped`). Per call. |
 | `LOCI_GROUNDING_EXTRA_COLLECTIONS` | empty | Comma-separated collections searched in addition to `mnemosyne`, `loci_sessions`, `loci_memory`. Read from payload field `text` with the named vector, except `ecc_skills` and `agent_core_chunks`, which have built-in mappings. |
+| `LOCI_GROUNDING_EXCLUDE_SOURCES` | `reflection_loop_tick,litellm` | Comma-separated payload `source` values never retrieved from `loci_memory`. Set to an empty string to exclude none (retracted and superseded points stay excluded). Per call. |
+| `LOCI_GROUNDING_EXCLUDE_SOURCES_MNEMOSYNE` | `loci-mcp` | The same for the `mnemosyne` collection. Set to an empty string to exclude none. Per call. |
+| `LOCI_GROUNDING_REVOCATION_FILE` | unset | Path of Loci's revocation list (`revoked.json`). Read on every grounded request. See Revocation above. Per call. |
 | `LOCI_RECALL_TOP_K` | `3` | Records injected. |
 | `LOCI_RECALL_MIN_SCORE` | `0.55` | Minimum Qdrant similarity score. |
 | `LOCI_RECALL_MIN_IMPORTANCE` | `0.2` | Minimum importance (an explicit 0 stays 0 and is filtered). |
